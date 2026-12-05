@@ -73,7 +73,7 @@ jobs:
       # npm audit 只读 package-lock.json 查 registry advisory DB，无需安装依赖（不跑 npm ci），
       # 也不需要 npm 缓存
       - name: 安装 Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
