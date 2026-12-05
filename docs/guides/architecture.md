@@ -188,26 +188,26 @@ graph LR
 - 共同点：落盘均走 `finalize_staged_package`，无旁路；`cancel_pending_update`（卸载流程）经状态临界区标记 + 操作互斥阻止在途操作重新提交。
 - 启动时后台 `apply_pending_on_startup`（2s 错峰）应用待定更新，与手动 apply 共用 `update_in_progress` 原子互斥。
 
-### 2.4 配置会话链（跨方案写盘防线）
+### 2.4 配置会话链（全局设置）
 
 ```mermaid
 graph LR
-    UI["前端持久会话面板"] --> START["POST /api/profiles/{id}<br/>/config-session/start"]
+    UI["浏览器设置的持久会话面板"] --> START["POST /api/profiles/{id}<br/>/config-session/start"]
     START --> MAT["Bridge 会话矩阵<br/>与登录 / 调试 / 重定向检测互斥"]
     MAT --> W["Worker profile_session_start<br/>headed 持久浏览器 + 录制"]
     START -->|"成功后记 (session_id, profile_id)"| REG["ConfigSessionRegistry<br/>bridge::session，仅进程内存"]
     STOP["POST .../config-session/stop<br/>（discard 可选）"] --> OWN{"归属校验"}
-    OWN -->|"活跃会话属于别的方案"| R409["409 拒绝<br/>跨方案写盘防线"]
-    OWN -->|"属于本方案"| SETTLE["结算：profiles_lock 事务<br/>recorded_actions + 开关一次性写回"]
+    OWN -->|"活跃会话属于别的方案"| R409["409 拒绝<br/>需要录制来源方案"]
+    OWN -->|"属于本方案"| SETTLE["结算：全局设置事务<br/>保存一个登录点击"]
     SETTLE --> TAKE["take() 清归属"]
     W -.->|"Worker 重启 / 回收后<br/>「无活跃会话」结构化错误"| HEAL["惰性自愈：清表 + 409"]
 ```
 
 - 占用互斥以 **Worker 侧为权威**（重复 start 回结构化错误 → 409）；Rust 会话矩阵把 `profile_session_start/stop` 归为持久类命令，在途登录 / 调试 / 重定向检测期间快速失败（同 `profile_auto_login` 口径）。
-- **归属注册表是跨方案写盘的唯一防线**：Worker 不感知方案 id，start 成功后 Rust 把 `(session_id, profile_id)` 记入 `ConfigSessionRegistry`（`bridge/session.rs`，BridgeSupervisor 持有）；stop 端点**先**做归属校验，「会话属于别的方案」一律 409——A 方案的录制永不写进 B 方案。
-- 非 discard 结算走与 `PUT /api/profiles/{id}` 同一 `profiles_lock` 事务（`recorded_actions + persistent_session_enabled=true` 一次性写回，并发保存不丢字段）；discard 仅关浏览器不落盘录制。
-- 陈旧归属惰性自愈：Worker 重启 / 回收后 stop 收到「无活跃会话」结构化错误 → 清表 + 409；`force_recycle` 强杀 Worker 时同步清表。
-- start 前编排侧 ensure `browser_profiles/<id>/`（`utils::paths::browser_profile_dir`），仅浏览器渠道支持（直连 / 脚本渠道无浏览器会话可录，400）。
+- 启动成功后，Rust 将 `(session_id, profile_id)` 记入由 BridgeSupervisor 持有的 `ConfigSessionRegistry`。结束请求必须携带录制来源方案，供录制中的凭据归一使用。
+- 「保存登录点击」仅更新 `global.persistent_browser_session.recorded_actions`，最多保存一个点击。自由浏览传 `record=false`，点击录制传 `click_only=true`。任务录制用 `apply=false` 取回动作，放弃或关闭浏览器用 `discard=true`，这两种操作都保留现有全局设置。
+- Worker 重启或回收后，结束请求收到「无活跃会话」错误时清除归属并返回 409。`force_recycle` 也会同步清除归属。
+- 配置会话和自动登录按需创建共用目录 `browser_profiles/.shared/`（`utils::paths::shared_browser_profile_dir`）。启动时使用当前方案的门户地址，仅浏览器渠道支持。
 
 ---
 

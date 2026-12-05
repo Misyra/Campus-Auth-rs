@@ -85,7 +85,7 @@ Windows release 为 GUI 子系统：双击 `campus-auth.exe` 不弹控制台，�
 | **设置** | 检测 / 浏览器 / 任务与环境 / 系统与更新 / 外观 | `config/settings.json`，`/api/config` |
 | 关于 | —（版本、更新与卸载） | — |
 
-“设置”可在左侧栏展开分类目录。所有设置显示在同一张长页中，可连续向下滚动；点击分类定位到对应区域，已填写的内容会保留。手机上使用“跳转到”菜单定位分类。服务端配置修改后在底部保存，外观偏好即时生效；滚到外观区域也可以保存前面尚未提交的配置。
+点击顶部导航切换设置分区。手机上可横向滑动导航，顶部搜索覆盖所有分区。切换分区会保留未保存的改动，修改服务端配置后点击右下角「保存」。外观偏好即时生效。
 
 > 账号属于**方案**而非全局设置：登录时使用的是「活跃方案」的账号，切换方案即切换账号。因此填账号请到「方案」页。
 
@@ -130,12 +130,16 @@ Windows release 为 GUI 子系统：双击 `campus-auth.exe` 不弹控制台，�
 - 每个 Profile 含可选 `auth_url`（固定登录网址）、可选 `trigger_url`（自定义重定向触发地址）、`username`/`password`（加密存储）、`isp`、`gateway_ip`/`wifi_ssid` 匹配规则、`active_task`（本方案用哪个浏览器任务，留空回退内置 `default`）、登录方式（浏览器自动化 / 直连请求 / 自定义脚本，后两者分别见 `docs/guides/http-login-guide.md` 与 `docs/guides/custom-script-guide.md`）与 `active_http_task` / `active_script_task`（直连 / 脚本渠道各用哪个任务，**空 = 未绑定，该渠道登录不可用**；两者都没有内置兜底任务——直连的门户地址因人而异、脚本渠道把登录整个交给脚本，均无法内置，故未绑定时方案编辑器会当场提示、保存被拒绝）。直连的请求参数不在方案里，而在「任务」页的直连任务中（`tasks/http/*.json`），同一个任务可被多个方案复用。
 - 这些字段**只在「方案」页编辑**；`GET /api/config` 顶层仍会扁平回传活跃方案的凭据（兼容既有客户端），但界面已不再从那里读写。
 - 浏览器登录网址**填写即直接使用，留空即跟随重定向**。留空时默认访问 `http://www.msftconnecttest.com/connecttest.txt`，可在“重定向高级设置”用 `trigger_url` 覆盖；触发地址必须为明文 `http`。Worker 首导航到触发地址并跟随门户跳转，`{{LOGIN_URL}}` 同步为触发地址；若常规公网探测全失败但本地网卡已连接，会谨慎启动一次浏览器触发门户，而不是一直显示“没网”（`docs/guides/task-writing-guide.md` 重定向登录）。
-- 匹配：按 `gateway_ip` 优先、其次 `wifi_ssid`（`src/config/profiles.rs`），约束数越多优先级越高（无用户可配的 `priority` 字段）；`auto_switch` 开启时 Engine 按 `monitor.profile_check_interval` 周期检测并自动切换（默认 **180 秒**，可配范围 60–600），切换后重置登录失败去重状态。**`auto_switch` 默认关闭**（2026-09-16 起，新配置生效）；关闭时方案页卡片可直接点击切换，开启时改由自动匹配决定（卡片不可手点）。
-- **持久会话（浏览器记住密码）**（仅浏览器渠道）：在方案编辑器勾选「启用持久会话」后，自动登录不再执行任务步骤，而是打开按方案落盘的持久浏览器上下文（`browser_profiles/<方案id>/`），由门户自己的「记住密码」回填账号密码并回放录制的登录点击。两种打开方式：
-  - **「打开浏览器配置 / 重新录制」**：拉起持久浏览器并开启点击录制——在里面登录门户并勾选门户的「记住密码」，完成后点「完成配置」把录制落盘（或「放弃」仅关闭）；这是首次启用或想更新录制动作时的入口。
-  - **「打开浏览器」**：已启用持久会话（保存后）可随时单独拉起同一个持久浏览器自由使用，**不录制**——手动输入密码登录、勾选门户的「记住密码」，用完直接关闭浏览器窗口即可；登录态与记住的密码留在持久目录里，之后的自动登录即可直接复用。只想补存凭据、不想重新录制时用这个。
-  - 配置会话全局一次只能有一个：会话进行中再点另一个打开入口会提示「配置会话进行中，请先关闭」；浏览器窗口被手动关掉即会话结束。持久目录里的 cookie/localStorage 永不清理（那是「记住密码」的全部载体）。
+- 匹配规则以已填写的字段为准，两项都填写时必须同时吻合。检测结果会分别显示网关和 Wi‑Fi 名称，macOS 首次读取 Wi‑Fi 名称时，可以在本机控制台点「授权读取 Wi‑Fi 名称」，在系统弹窗中允许定位并重新检测。系统未提供名称时，可以只设置网关；使用 Wi‑Fi 名称规则要求程序能读取当前名称。约束数越多优先级越高（无用户可配的 `priority` 字段）；`auto_switch` 开启时 Engine 按 `monitor.profile_check_interval` 周期检测并自动切换（默认 **180 秒**，可配范围 60–600），切换后重置登录失败去重状态。**`auto_switch` 默认关闭**（2026-09-16 起，新配置生效）；关闭时方案页卡片可直接点击切换，开启时改由自动匹配决定（卡片不可手点）。
 - `default` 为保底 Profile，不可删除。
+
+### 持久会话（浏览器记住密码）
+
+在「设置 → 浏览器」点「打开浏览器」，在当前方案的门户手动登录一次。若门户提供「记住密码」，可以勾选。浏览器会将可持久化的 Cookie 等数据保存在共用目录 `browser_profiles/.shared/`。
+
+若门户回填后仍需要点击登录，点「录制登录点击」，用同一份浏览器数据重新打开门户，在门户点一次登录，再回设置点「保存登录点击」。录制只保存点击目标。
+
+打开「启用持久会话」后，所有浏览器登录方案共用这份浏览器数据和可选的登录点击。自动登录打开当前方案的门户，由网络检测确认是否已登录。
 
 ## 4. 任务系统
 
@@ -183,7 +187,7 @@ Windows release 为 GUI 子系统：双击 `campus-auth.exe` 不弹控制台，�
 ## 7. 系统托盘与开机自启
 
 - 托盘菜单自上而下：**状态**（引擎 · 网络，登录进行中时追加登录态；只读信息行，引擎运行中为正常深色、未运行时灰化）、分隔线、**启动监测 / 停止监测**（随引擎状态切换文本）、**手动登录**（等同控制台「手动登录」按钮，来源标记为手动）、**打开控制台**、**退出**；轻量模式支持按需唤醒 Web 控制台。左键单击托盘图标直接打开控制台（`src/tray`）。托盘不再提供更新检查入口，更新走关于页或设置 · 系统与更新。
-- macOS：托盘按用户决策禁用（`tray-icon` 要求主线程 NSApplication 事件循环，与 tokio 冲突），轻量模式自动降级为完整模式，Web 入口仍可用。
+- macOS：完整模式支持菜单栏图标，左键打开控制台，右键打开托盘菜单。选择轻量模式时会自动使用完整模式。
 - Linux：依赖 GTK3 / libayatana-appindicator（`TrayManager::spawn` 内 `gtk::init` + glib 主循环），无桌面环境时托盘不启动但 Web 仍可用。
 - 开机自启：`--autostart enable/disable`（`src/utils/platform` 三端实现；Windows 为计划任务/VBS，macOS 为 LaunchAgent，Linux 为 systemd/autostart）。
 
@@ -200,7 +204,8 @@ Windows release 为 GUI 子系统：双击 `campus-auth.exe` 不弹控制台，�
 
 入口：关于页「检查更新」（`GET /api/check-update` 按通道拉清单，`GET /api/update-state` 回放上次检查时间）与「立即更新」（`POST /api/system/update`）。另有两条**手动更新**入口：「选择安装包」按钮（`POST /api/system/update-package`）与 `update/` 目录放置（见下）。
 
-- 通道（`config.global.updater.channel`）：`stable` 仅正式版（`releases/latest` 单包语义）、`prerelease` 仅预发布、`all` 正式+预发布一起按 semver 取最高；`all` 在 releases 列表为空时回退单包口径（`src/updater/check.rs::fetch_manifest_for_channel`）。
+- 通道（`config.global.updater.channel`）：`stable` 跟随最新正式版，`prerelease` 跟随最新预发布（没有预发布时跟随正式版），`all` 在正式版和预发布中选版本号最高的一项。
+- 更新检查先选版本，再从该版本的 `latest.json` 读取当前平台的 SHA-256。测试版候选缺包或校验文件时，只尝试更早的测试版。
 - 总开关：`auto_check_enabled` 关闭后后台循环与启动检查均静默，仅保留手动检查；`check_interval_hours==0` 仅做启动检查（`src/updater/mod.rs` 的 `due_now` 语义）。
 - 状态落盘：每次检查无论成败均刷新 `update/last_check.json`（UTC RFC3339，`last_check_at`/`has_update`/`latest_version`/`error`），前端据此展示“上次检查”。
 - 校园网登录、探测与 DNS 的出口统一在“方案 → 认证设置 → 校园网出口”配置，可选择直连、指定物理网卡、指定 HTTP / SOCKS5 代理或系统默认，详见[统一出口与 TUN 配置](proxy-bypass-guide.md)。更新下载代理独立，仍由 `updater.proxy_url` / 旧 `proxy_port` 管理。

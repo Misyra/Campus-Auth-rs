@@ -26,7 +26,7 @@ Campus-Auth（中文名「认证喵」）是一个校园网自动认证工具。
 | 敏感数据清零 | zeroize |
 | 时间 / Cron | chrono + cron |
 | 系统托盘 | tray-icon |
-| 系统通知 | notify-rust（Windows toast / macOS NSNotification / Linux DBus） |
+| 系统通知 | notify-rust（Windows toast / Linux DBus），原生通知助手（macOS UserNotifications） |
 | API 契约 | utoipa（`#[utoipa::path]` 注解 → OpenAPI 3.1.0 文档生成，见 `src/web/openapi.rs`） |
 | 属性测试 / Fuzz | proptest（512 cases 统一口径）/ cargo-fuzz（`fuzz/` 独立 crate） |
 | 前端嵌入 | rust-embed |
@@ -198,7 +198,8 @@ NDJSON IPC 协议：Rust 通过 stdin 发命令，Worker 通过 stdout 返结果
 
 ### Updater（更新器）
 
-- 通道：`UpdateChannel::{Stable,Prerelease,All}`（`src/config/schema.rs`），`All` 下正式/预发布一起按 semver 取最高；`Prerelease` 枚举为空时回退正式版清单（单包口径），`All` 无回退——列表为空即 `NoMatchingRelease`（默认 GitHub 源下 releases 列表为空意味着 releases/latest 同样不可用，回退无意义）
+- 通道：`UpdateChannel::{Stable,Prerelease,All}`（`src/config/schema.rs`），`All` 下正式/预发布一起按 semver 取最高，列表为空即 `NoMatchingRelease`；`Prerelease` 枚举为空时回退正式版清单（单包口径）。枚举候选缺当前平台包或校验文件时只尝试同一通道内的更低版本。
+- 发布清单：每个 GitHub Release 上传一份 `latest.json` 集中保存各桌面包的下载地址和 SHA-256。配置签名密钥时对整份清单签名，签名校验通过后再按本机平台选包。
 - 状态落盘：`update/last_check.json`（UTC RFC3339，`GET /api/update-state` 回放，前端“上次检查”数据源）；每次检查无论成败均刷新
 - 开关：全局 `auto_check_enabled` 为总开关（关后仅手动检查）；`check_interval_hours==0` 仅启动检查；有周期检查时 `check_on_startup` 与首轮 due_now 语义等价
 - 代理收敛：`resolved_proxy_url()`（`proxy_url` 显式优先，回退旧 `proxy_port` 兼容）
@@ -345,7 +346,7 @@ Conventional Commits，中文描述：
 - **成败判定是退出码**：`0` 视为本次尝试成功，但 `worker_config` 必须是 `{}`——这样 `has_explicit_success_condition()` 恒为 false，登录后网络验证兜底才生效（"脚本说成功但没登上"不会被记成成功）。`2` 为 `ManualRequired`、`3` 为 `InvalidCredential`，两者终态停止；其他非 0 为 `AssertionFailed`（可重试、**不**回收 Worker）
 - 脚本失败**不得**触发 Worker 回收：`should_force_recycle` 的判定点必须同时受 `uses_bridge` 保护，否则一次脚本失败会去杀另一条在跑的浏览器登录
 - 三条保存路径（`POST` / `PUT /api/profiles/{id}`、`PATCH /api/config`）共用 `validate_login_task_binding`：直连与脚本渠道都**没有内置兜底任务**，未绑定或绑错类型必须在保存时拦下（放过去等于把配置错误伪装成运行错误）
-- **持久会话语义**（方案级 `persistent_session_enabled`）：启用后浏览器使用持久目录 `<base>/browser_profiles/<profile_id>/`（门户「记住密码」等凭据跨进程留存），登录先走 `profile_auto_login` 回放（门户凭据回填 + 录制动作回放；命令级预算 300s）。**Worker 回放返回 `Success` ≠ 登录成功**：沉降窗口均为 best-effort，登录成败恒由 Rust 侧登录后网络验证兜底判定（`has_explicit_success_condition` 对持久模式恒 false）——排障以登录历史的网络验证结论为准，勿以 Worker 消息定性（known-issues #31）。删除方案联动清理对应持久目录（幂等），PUT 保存剥离 `recorded_actions` 防旧草稿覆盖录制
+- **持久会话语义**（全局 `global.persistent_browser_session`）：浏览器设置保存通用开关和录制，启用后所有浏览器登录方案使用同一个持久目录 `<base>/browser_profiles/.shared/`（门户「记住密码」等凭据跨进程留存），登录先走 `profile_auto_login` 回放（复用浏览器登录状态 + 可选的单击回放；命令级预算 300s）。**Worker 回放返回 `Success` ≠ 登录成功**：沉降窗口均为 best-effort，登录成败恒由 Rust 侧登录后网络验证兜底判定（`has_explicit_success_condition` 对持久模式恒 false）——排障以登录历史的网络验证结论为准，勿以 Worker 消息定性（known-issues #31）。删除方案后保留全局录制和共用目录。更新开关与保存单次登录点击分别走全局设置事务
 - **直连渠道旧管线脱糖后的行为变化**（known-issues #30，成文取舍）：带 `steps` 流程任务的 logout 下线动作从「静默跳过」改为「第一步前执行」；旧任务形态（无 `steps` 的加密脚本 / 前置请求 / 单请求）并入流程口径——单步 `min(20s, 总预算剩余)` 超时、120s 总预算、变量预算（单变量 8KiB / 累计 128KiB）、判定文案统一为流程形态。老配置无需迁移、执行结果等价，但超时 / 文案 / 预算边界行为与旧版存在可感知差异，登录文案与排障按流程形态解读
 
 ### Web 服务安全防线

@@ -16,7 +16,7 @@
 - [x] **安卓壳层四项 + 前置①②③**：restart/shutdown android 门（d02e0c2）/ WebView 文件选择与下载含 blob（684f590）/ local-token 安卓下架 + `nativeBootstrapSecret` fragment 引导（a49fb36）/ FGS nativeStop 异步可重启（7b6aac8）/ 密钥路径挂 `CAMPUS_AUTH_BASE_DIR`（ac73d85）；BootReceiver 双状态源④按计划留 P2
 - [x] **其余 P3 全量**：IPv6 剥括号（43acd2e）/ Docker TZ 文档（913b97f）/ XDG 转义与 Linux 观测（d9ad14f + b11a2eb）/ App Paths 注册表（b317e20）/ 通知 AUMID（e9d1bbb）/ uv 哨兵（a19bde4）/ 诊断脱敏等，逐项见 changelog 同名分节
 - [ ] **终检与复验**：统一门禁全绿（fmt 已收口 56b2e1e；android target / 前端含覆盖率门禁已过）+ clippy --all-targets 与全量 cargo test 收口中 + 实例复验（连接风暴复测、录制弹窗回归）+ 托盘目检完成（2026-11-22，观感反馈已修 be74a7c）；CI 全矩阵（含 e2e-login-chain / rust-tests-unix 真机）待 PR 触发
-- [ ] **日志按日文件名 UTC/本地错位（2026-11-22 实机发现，P3）**：`tracing_appender::rolling::daily` 文件名取 UTC 日期（rolling.rs:198 `OffsetDateTime::now_utc`）——02:18 CST 启动仍写 `app.log.2026-11-21`，而 `is_active_log_file` 按**本地**今天比对（logging.rs:294），本地 00:00–08:00 窗口内正在写的活跃文件被误判可清理（过期/配额清理可能删在写文件）；文件名日期标签对 UTC+8 用户恒滞后一天。修法方向：活跃判定改与 appender 同源的 UTC 口径，或清理守卫直接比对当前 writer 持有的目标文件名
+- [x] **日志按日文件名与清理错位（2026-11-22 实机发现，P3）**：文件名改按本地日期轮转，清理与轮转共用写入路径保护；跨午夜尚未写入新一天时保留旧目标，仪表盘和反馈包优先读取实际写入的日志。
 
 ## 录制生成独立任务（2026-11-21 立项，**已落地**）
 
@@ -105,7 +105,7 @@ APK（单进程）
 - [ ] **P1 前置（2026-11-19 第二轮审查发现；2026-11-21 修复战役已收①②③，仅剩④）**：① 密钥路径——**已修（ac73d85）**：android 下 `default_key_path` 挂 `CAMPUS_AUTH_BASE_DIR`（仅 android target 生效——桌面读该变量会静默换钥致旧 `ENC:` 失解，刻意不扩平台）；真机必败点修正为「首次保存带密码凭据时 EACCES」而非 nativeInit 恒返 0（密钥懒加载不阻断容器构造，见审查报告）；② `MainActivity` 主线程同步调 nativeInit——**已修（a49fb36）**：移后台线程 + 完成后回 UI 线程以 `#auth=` fragment 加载 WebView（ForegroundServiceDidNotStartInTime 排队链一并消除，fetchLocalToken 路径删除）；③ FGS `onDestroy` 单程生命周期——**已收敛（7b6aac8）**：nativeStop 异步受理 + INSTANCE 复位可重启 + logging 二次 init 显式处理；launcher 正式 Android 模式仍留后续；④ BootReceiver autostart 双状态源——**未动**，P2 接设置 UI 时以 Rust 配置为唯一事实源
 - [ ] **P1 真机 MVP**：真机全链路（掉线检测 → 自动重登 → 通知）；JNI 状态回传由 5s 轮询换 WS 订阅；启动编排从 ffi 薄层迁入 launcher 正式 Android 模式；mock 门户（`tests/mock-servers/full-portal`）+ 真机两套验证
 - [ ] **P2 系统集成**：autostart 设置 UI、电池优化引导 + 保活指引页、PC 配置经 repo 导入导出迁移、前端按 `/api/system` android 字段隐藏浏览器/脚本渠道入口、Android 16 LNP 权限位前瞻声明
-- [ ] **P3 发布链路**：release.yml Android job（cargo-ndk + gradle assembleRelease 签名）、应用内更新（版本检查 → APK 下载 → 安装意图，复用镜像回退）、四端同版注入（Gradle 版本号）、`docs/guides` 用户指南
+- [ ] **TODO(P3)：安卓正式发布（暂缓）**。当前调试 APK 仅供本地试装，暂不上传 GitHub Releases。待办包括 `release.yml` 安卓构建与发布签名、应用内更新（版本检查 → APK 下载 → 安装意图，复用镜像回退）、四端版本号同步，以及 `docs/guides` 用户指南。
 
 ## 前端现代化排查与优化批次（2026-11-13 立项）
 
