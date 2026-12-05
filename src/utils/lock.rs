@@ -204,8 +204,8 @@ pub fn is_own_process(pid: u32) -> bool {
             if ok == 0 {
                 return false;
             }
-            let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-            path.contains("campus-auth") || path.contains("campus_auth")
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            is_campus_auth_executable(Path::new(&path))
         }
     }
     #[cfg(target_os = "macos")]
@@ -227,21 +227,28 @@ pub fn is_own_process(pid: u32) -> bool {
         if len <= 0 {
             return false;
         }
-        let path = String::from_utf8_lossy(&buf[..len as usize]).to_lowercase();
+        let path = String::from_utf8_lossy(&buf[..len as usize]);
         // 本 cfg 块即函数末尾分支：块尾表达式就是返回值，不存在会误落入的尾部 false
-        path.contains("campus-auth") || path.contains("campus_auth")
+        is_campus_auth_executable(Path::new(path.as_ref()))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         // /proc/<pid>/exe 读不到（已退出/无权限）即视为非本程序
         if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-            let s = link.to_string_lossy().to_lowercase();
             // 必须显式 return：漏写会静默落到末尾的 false，unix 上 --force 永远杀不掉旧实例
-            return s.contains("campus-auth") || s.contains("campus_auth");
+            return is_campus_auth_executable(&link);
         }
         // 未知平台无 /proc：退化为保守拒绝（由调用方清理残留文件后抢锁）
         false
     }
+}
+
+// 目录名也可能含有程序名（例如项目或便携包目录），只允许可执行文件名参与匹配。
+fn is_campus_auth_executable(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.contains("campus-auth") || name.contains("campus_auth")
+    })
 }
 
 // 目标 PID 的可执行文件路径（macOS libproc，返回路径长度，失败返回 0）
@@ -421,18 +428,37 @@ mod tests {
         assert!(is_own_process(std::process::id()));
     }
 
-    /// 异名子进程（/bin/sleep）路径不含 campus-auth，不得误判为本程序进程
+    #[test]
+    fn process_match_uses_only_the_executable_name() {
+        assert!(!is_campus_auth_executable(
+            &Path::new("Campus-Auth-rs").join("sleep")
+        ));
+        assert!(is_campus_auth_executable(Path::new("Campus-Auth.exe")));
+        assert!(is_campus_auth_executable(Path::new("campus_auth-hash")));
+    }
+
+    /// 异名子进程不得误判为本程序进程
     #[cfg(unix)]
     #[test]
     fn test_is_own_process_foreign_child_is_false() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("5")
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf 'ready\\n'; read -r done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
-            .expect("spawn /bin/sleep");
-        let pid = child.id();
-        assert!(!is_own_process(pid), "/bin/sleep 不应被识别为本程序");
-        child.kill().expect("终止 sleep 子进程");
-        child.wait().expect("回收 sleep 子进程");
+            .expect("启动 /bin/sh");
+        // 等待子进程发出就绪标志，避免在 exec 尚未完成时读到父进程的可执行路径。
+        let mut output = std::io::BufReader::new(child.stdout.take().expect("子进程标准输出"));
+        let mut ready = String::new();
+        output.read_line(&mut ready).expect("读取就绪标志");
+        let is_own = is_own_process(child.id());
+        drop(child.stdin.take());
+        child.wait().expect("回收 sh 子进程");
+        assert_eq!(ready.trim_end(), "ready");
+        assert!(!is_own, "/bin/sh 不应被识别为本程序");
     }
 
     /// 已退出并被回收的 PID 取不到路径，按保守方向返回 false

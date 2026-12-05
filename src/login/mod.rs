@@ -1507,15 +1507,7 @@ impl LoginOrchestrator {
                 // 的连锁风险。状态广播与历史按 M4 协议一并补齐——会话确实
                 // panic 过，StatusManager 停留 Running 会误导引擎与前端。
                 let message = "登录会话内部异常，已中止";
-                result_slot.set_result(LoginResult {
-                    network_retryable: false,
-                    terminal: LoginTerminal::Failed,
-                    message: message.into(),
-                    source,
-                    duration: Duration::ZERO,
-                    attempts: 0,
-                });
-                tracing::error!("登录会话 task panic，已补写失败终态（含状态广播与历史记录）");
+                tracing::error!("登录会话 task panic，正在补写失败终态");
                 if let Some(m) = &metrics {
                     m.inc_login_failure();
                 }
@@ -1548,6 +1540,14 @@ impl LoginOrchestrator {
                 if let Err(e) = history.record(&entry).await {
                     warn!("登录历史写入失败: {e}");
                 }
+                result_slot.set_result(LoginResult {
+                    network_retryable: false,
+                    terminal: LoginTerminal::Failed,
+                    message: message.into(),
+                    source,
+                    duration: Duration::ZERO,
+                    attempts: 0,
+                });
             }
             // F6：run() 返回即全部收尾动作（含 emit 的 close_browser）完成，
             // 触发通知供抢占方放行新会话；无等待者时存储许可，不丢失

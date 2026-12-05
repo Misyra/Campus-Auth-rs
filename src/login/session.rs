@@ -1024,10 +1024,8 @@ impl LoginSession {
         }
     }
 
-    /// 终态收尾：写入共享结果槽 → 广播状态 → 记录历史 → 更新内部状态
+    /// 终态收尾：广播状态 → 写入历史及共享结果槽 → 回收浏览器
     async fn emit(&self, result: LoginResult) {
-        self.result_slot.set_result(result.clone());
-
         let history = match result.terminal {
             LoginTerminal::Success => HistoryResult::Success,
             LoginTerminal::Failed => HistoryResult::Failed,
@@ -1055,8 +1053,8 @@ impl LoginSession {
             retry_count: result.attempts.saturating_sub(1),
         });
 
-        // 终态事件发布（事件源接入，在既有状态发射旁追加）：emit 是结果槽写入
-        // （终态首次发射、供所有等待方读回）的单一位置，成功发
+        // 终态事件发布（事件源接入，在既有状态发射旁追加）：emit 也是正常终态
+        // 写入结果槽的入口，成功发
         // [`AppEvent::LoginSucceeded`]、最终失败发 [`AppEvent::LoginFailed`]；
         // 取消终态不发（既非成功也非最终失败）。重试预算内的中间失败在
         // try_retry 处转入下一轮，不经过终态发射，天然不发。载荷为白名单摘要
@@ -1102,6 +1100,8 @@ impl LoginSession {
         if let Err(e) = self.deps.history_service.record(&entry).await {
             warn!("登录历史写入失败: {e}");
         }
+        // 单次登录的调用方拿到结果即可退出，必须先等待历史写入结束。
+        self.result_slot.set_result(result.clone());
 
         // 会话终态后回收浏览器资源（Worker 进程保留）。**仅普通浏览器计划执行**：
         // 直连/脚本会话不经 Bridge 驱动 Worker，没有自己的浏览器可关——若不按

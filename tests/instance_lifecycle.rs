@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 /// 实例，串行执行避免资源竞争放大启动耗时抖动
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[test]
-fn instance_lock_status_and_graceful_stop() {
+#[tokio::test]
+async fn instance_lock_status_and_graceful_stop() {
     let dir = tempfile::TempDir::new().expect("创建临时目录失败");
     let base = dir.path().to_str().unwrap().to_string();
     let port = free_port();
@@ -39,6 +39,16 @@ fn instance_lock_status_and_graceful_stop() {
     assert!(
         wait_listening(port),
         "首个实例未在期限内开始监听端口 {port}；stderr: {}",
+        std::fs::read_to_string(&err_log).unwrap_or_default()
+    );
+    // 预绑定端口能建立 TCP 连接时，正式端口还可能未写入 .instance。
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            campus_auth::utils::lock::query_instance(dir.path())
+                .is_some_and(|info| info.pid == first.0.id() && info.port == port && info.running)
+        })
+        .await,
+        "首个实例未在期限内登记监听端口 {port}；stderr: {}",
         std::fs::read_to_string(&err_log).unwrap_or_default()
     );
 
