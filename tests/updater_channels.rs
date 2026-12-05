@@ -1,7 +1,7 @@
 //! 更新通道集成测试：三通道清单选取 + 回退语义 + 上次检查状态落盘
 //!
 //! 进程内起一个回环 HTTP mock 模拟 GitHub Releases API 形态
-//! （`releases/latest` 单发布 + `releases` 列表 + `.sha256` 伴随文件），
+//! （`releases/latest` 单发布、`releases` 列表、版本清单和 `.sha256` 伴随文件），
 //! 经真实 `ConfigService` + `UpdaterService::check_update` 走完整网络路径。
 //! 更新器对回环 http 放行（见 `check::is_allowed_update_url`），无需 TLS。
 
@@ -141,13 +141,20 @@ fn assets_json(port: u16, tag: &str) -> serde_json::Value {
 
 /// 单个 GitHub Release 对象
 fn release_json(port: u16, tag: &str, prerelease: bool, draft: bool) -> serde_json::Value {
+    let mut assets = assets_json(port, tag);
+    if tag == remote_prerelease_tag() {
+        assets.as_array_mut().unwrap().push(serde_json::json!({
+            "name": "latest.json",
+            "browser_download_url": format!("http://127.0.0.1:{port}/assets/{tag}/latest.json"),
+        }));
+    }
     serde_json::json!({
         "tag_name": format!("v{tag}"),
         "prerelease": prerelease,
         "draft": draft,
         "published_at": "2026-09-01T00:00:00Z",
         "body": format!("changelog of {tag}"),
-        "assets": assets_json(port, tag),
+        "assets": assets,
     })
 }
 
@@ -223,6 +230,22 @@ fn spawn_github_mock() -> GithubMockGuard {
                 } else {
                     // 平台安装包本体：检查路径不会下载，占位即可
                     match path.as_str() {
+                        p if p == format!("/assets/{}/latest.json", remote_prerelease_tag()) => {
+                            Some((
+                                serde_json::json!({
+                                    "version": remote_prerelease_tag(),
+                                    "platforms": {
+                                        current_platform_key(): {
+                                            "url": format!("http://127.0.0.1:{port}/assets/pkg.zip"),
+                                            "sha256": "b".repeat(64),
+                                            "size": 16,
+                                        },
+                                    },
+                                })
+                                .to_string(),
+                                "application/json",
+                            ))
+                        }
                         p if p.starts_with("/assets/") => {
                             Some(("fake-payload".into(), "application/zip"))
                         }
@@ -412,9 +435,16 @@ async fn stable_channel_fetches_releases_latest() {
     )
     .await;
     let info = svc.check_update().await.expect("检查不应失败");
+    let info = info.expect("远程正式版应高于当前版本");
+    assert_eq!(info.latest_version, remote_stable_tag());
+    assert_eq!(info.sha256, FAKE_SHA);
+    let package = reqwest::Url::parse(&info.url).unwrap();
     assert_eq!(
-        info.expect("远程正式版应高于当前版本").latest_version,
-        remote_stable_tag()
+        *mock.requests.lock().unwrap(),
+        [
+            "/repos/o/r/releases/latest".to_string(),
+            format!("{}.sha256", package.path()),
+        ]
     );
 }
 
@@ -432,10 +462,19 @@ async fn prerelease_channel_picks_highest_semver() {
         "prerelease",
     )
     .await;
-    let info = svc.check_update().await.expect("检查不应失败");
+    let info = svc
+        .check_update()
+        .await
+        .expect("检查不应失败")
+        .expect("远程 beta 应高于当前版本");
+    assert_eq!(info.latest_version, remote_prerelease_tag());
+    assert_eq!(info.sha256, "b".repeat(64));
     assert_eq!(
-        info.expect("远程 beta 应高于当前版本").latest_version,
-        remote_prerelease_tag()
+        *mock.requests.lock().unwrap(),
+        [
+            "/repos/o/r/releases".to_string(),
+            format!("/assets/{}/latest.json", remote_prerelease_tag()),
+        ]
     );
 }
 

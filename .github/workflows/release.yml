@@ -18,12 +18,9 @@ name: Release
 # Linux arm64（ubuntu-24.04-arm 原生 runner：tray-icon/GTK 在原生环境直接链接，
 # 交叉链接缺 aarch64 GTK 库故不用交叉路线；updater 的 linux-arm64 平台键已就绪）。
 #
-# 发布清单签名（T6-4）：Secret MANIFEST_SIGNING_KEY（ed25519 私钥）存在时，
-# build job 以 CAMPUS_MANIFEST_SIGNING=1 构建二进制（嵌入仓内 resources/manifest-pubkey
-# 公钥），manifest job 组装全平台 latest.json → 助手 --sign-manifest 签名 →
-# --verify-manifest 用仓内公钥复核（私钥/公钥不匹配即失败）→ 上传 latest.json；
-# Secret 缺失时两侧都跳过（构建不嵌公钥，客户端不做清单签名校验）并输出警告。
-# 两侧必须同源同批：要么同时启用，要么都不做。
+# 每个版本都组装并上传全平台 latest.json。配置 MANIFEST_SIGNING_KEY 时，
+# build job 以 CAMPUS_MANIFEST_SIGNING=1 嵌入仓内公钥，manifest job 上传前用
+# --sign-manifest 签名并用 --verify-manifest 复核。签名与公钥嵌入同批启用。
 
 on:
   push:
@@ -288,6 +285,8 @@ jobs:
             echo
             printf '%s\n' "$section"
             echo
+            # Markdown 中的反引号与命令示例需要原样写入发布说明。
+            # shellcheck disable=SC2016
             printf '%s\n' \
               '## 平台运行说明' \
               '' \
@@ -309,14 +308,14 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
 
   manifest:
-    name: 签名发布清单
+    name: 生成发布清单
     needs: build
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     env:
       RELEASE_TAG: ${{ github.ref_name }}
       # T6-4 清单签名启用判定：与 build job 的 CAMPUS_MANIFEST_SIGNING 同源同批
-      # （Secret 存在 → 两侧同时启用；缺失 → 两侧都不做，本 job 只输出警告）
+      # 无密钥时仍发布清单，签名和公钥嵌入同时跳过。
       HAS_SIGNING_KEY: ${{ secrets.MANIFEST_SIGNING_KEY != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -363,17 +362,17 @@ jobs:
       # 全平台清单：版本/发布日期/更新说明取自 Release 元数据，平台包信息来自
       # 各矩阵产物与其 .sha256 伴随文件（名称按矩阵约定推导）
       - name: 组装发布清单（latest.json）
-        if: steps.signing.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json, os, subprocess, sys, urllib.request
+          import json, os, re, subprocess, sys, urllib.request
+          from urllib.parse import quote
 
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["GITHUB_REPOSITORY"]
           meta = json.loads(subprocess.check_output(
-              ["gh", "release", "view", tag, "--json", "assets,body,publishedAt"]))
+              ["gh", "api", f"repos/{repo}/releases/tags/{quote(tag, safe='')}"]))
           assets = {a["name"]: a for a in meta["assets"]}
 
           # 构建矩阵 target → 更新器平台键（与 Rust 侧 infer_platform_key 对齐）。
@@ -396,11 +395,13 @@ jobs:
               if not asset or not sha_asset:
                   missing.append(name)
                   continue
-              sha_doc = urllib.request.urlopen(
-                  sha_asset["browser_download_url"], timeout=60).read().decode().strip()
+              with urllib.request.urlopen(sha_asset["browser_download_url"], timeout=60) as response:
+                  fields = response.read().decode().split()
+              if not fields or re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]) is None:
+                  sys.exit(f"发布资产的 SHA-256 摘要无效: {name}.sha256")
               platforms[key] = {
                   "url": asset["browser_download_url"],
-                  "sha256": sha_doc.split()[0].lower(),
+                  "sha256": fields[0].lower(),
                   "size": asset["size"],
               }
           if missing:
@@ -409,7 +410,7 @@ jobs:
 
           manifest = {
               "version": tag[1:] if tag.startswith("v") else tag,
-              "release_date": (meta.get("publishedAt") or "")[:10],
+              "release_date": (meta.get("published_at") or "")[:10],
               "changelog": meta.get("body") or "",
               "platforms": platforms,
           }
@@ -431,7 +432,6 @@ jobs:
         run: ./target/release/campus-auth-helper --verify-manifest latest.json
 
       - name: 上传清单到 GitHub Release
-        if: steps.signing.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$RELEASE_TAG" latest.json --clobber

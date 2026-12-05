@@ -223,8 +223,8 @@ async fn manifest_from_github_release(
 
 /// [`manifest_from_github_release`] 的核心实现（`verifying_key` 可注入）
 ///
-/// 复用[`fetch_manifest`]的 tag_name 分支与通道列表路径：解析版本号，逐平台
-/// 资产拉取 `.sha256` 伴随文件（缺失的平台包直接跳过，见 G11/G12）。
+/// 复用[`fetch_manifest`]的 tag_name 分支与通道列表路径：优先下载该版本的
+/// `latest.json`，未嵌公钥时可回退到当前平台的 `.sha256` 伴随文件。
 async fn manifest_from_github_release_with_key(
     client: &reqwest::Client,
     body: &serde_json::Value,
@@ -253,8 +253,7 @@ async fn manifest_from_github_release_with_key(
         .flatten()
         .cloned()
         .collect();
-    // T6-4：优先使用发布方随发布上传的已签名清单 latest.json（对完整清单的
-    // 整体签名，含全平台包信息）。回退口径按构建形态二分：
+    // 优先使用该版本附带的平台清单 latest.json。回退口径按构建形态二分：
     // - 嵌公钥构建（verifying_key = Some）：资产缺失或不可用（下载 / 解析 /
     //   签名校验失败）一律直接拒绝，绝不回退逐资产合成清单——合成清单无签名
     //   字段，属纯 TLS 信任，与嵌钥构建的签名信任锚不可共存（fail-closed）。
@@ -272,7 +271,7 @@ async fn manifest_from_github_release_with_key(
                 // 错误原样上抛
                 Err(e) if verifying_key.is_some() => return Err(e),
                 Err(e) => {
-                    tracing::warn!("随发布上传的已签名清单不可用（{e}），回退逐资产合成清单")
+                    tracing::warn!("随发布上传的清单不可用（{e}），尝试当前平台的校验文件")
                 }
             }
         }
@@ -315,7 +314,7 @@ async fn manifest_from_github_release_with_key(
     })
 }
 
-/// 从发布资产中定位发布方签名的清单文件 `latest.json`（T6-4）
+/// 从发布资产中定位该版本的清单文件 `latest.json`
 ///
 /// 文件名精确匹配（忽略大小写）；返回其下载 URL。URL 未通过更新源白名单时
 /// 按缺失处理（与 `.sha256` 伴随文件同口径：URL 完全由清单侧资产清单控制，
@@ -421,11 +420,8 @@ fn releases_list_url(source_url: &str) -> Option<String> {
 ///   无任何预发布时回退正式版清单（避免测试版通道用户长期无更新可检）；
 /// - [`UpdateChannel::All`]：枚举列表取 semver 最高者（正式/预发布一起比）。
 ///
-/// **候选失败回退口径**：首选候选（按通道选取的 semver 最高者）缺当前平台资产或
-/// 缺 `.sha256` 校验文件时，按 semver 降序在**全列表**内继续尝试其余候选——不再
-/// 区分通道类型（预发布候选失败后允许落到更低的正式版，发布流程漏传某平台包
-/// 不应让用户错过紧随其后的完好发布）；其余错误（网络 / 解析 / 限流）立即返回，
-/// 全部候选失败返回最后一个可恢复错误。
+/// 候选缺当前平台资产或校验文件时，按 semver 降序尝试同一通道的下一个候选。
+/// 其余错误立即返回，全部候选失败时返回最后一个可恢复错误。
 ///
 /// 列表枚举依赖 GitHub API 地址形态；自定义 latest.json 镜像无法枚举，
 /// 记 warn 后回退单清单（通道降级为"跟随该清单"）。
@@ -476,25 +472,19 @@ pub(crate) async fn fetch_manifest_for_channel(
         .await
         .map_err(UpdaterError::ManifestFetchFailed)?;
 
-    // 过滤草稿后按通道筛选首选候选（列表按创建时间排序，
-    // 直接取首项可能选中回迁的旧版本发布）
-    let best = select_release_for_channel(&releases, channel);
-    let Some(best) = best else {
+    // 列表按创建时间排序，回迁的旧版本可能排在最新版本前面。
+    let candidates = releases_for_channel(&releases, channel);
+    if candidates.is_empty() {
         // 测试版通道下无任何预发布：回退正式版清单（releases/latest）
         if channel == UpdateChannel::Prerelease {
             tracing::info!("测试版通道下远程无预发布，回退正式版清单");
             return fetch_manifest(client, source_url).await;
         }
         return Err(UpdaterError::NoMatchingRelease);
-    };
+    }
 
-    // 首选候选先试；缺平台资产/校验文件时按 semver 降序在全列表内继续尝试
-    // （见函数 doc comment 的回退口径），其余错误立即返回
-    let ordered = releases_sorted_by_version_desc(&releases);
     let mut last_recoverable: Option<UpdaterError> = None;
-    for candidate in
-        std::iter::once(best).chain(ordered.into_iter().filter(|r| !std::ptr::eq(*r, best)))
-    {
+    for candidate in candidates {
         let tag = candidate
             .get("tag_name")
             .and_then(|v| v.as_str())
@@ -506,7 +496,7 @@ pub(crate) async fn fetch_manifest_for_channel(
             ) => {
                 tracing::info!(
                     tag,
-                    "候选发布缺当前平台资产或校验文件（{e}），尝试更低版本候选"
+                    "候选发布缺当前平台资产或校验文件（{e}），尝试同通道的更低版本"
                 );
                 last_recoverable = Some(e);
             }
@@ -516,31 +506,12 @@ pub(crate) async fn fetch_manifest_for_channel(
     Err(last_recoverable.unwrap_or(UpdaterError::NoMatchingRelease))
 }
 
-/// 将 Releases 列表按 semver 降序排序（过滤草稿与 tag 无法解析的条目）
-fn releases_sorted_by_version_desc(releases: &[serde_json::Value]) -> Vec<&serde_json::Value> {
-    let mut parsed: Vec<(Version, &serde_json::Value)> = releases
-        .iter()
-        .filter(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
-        .filter_map(|r| {
-            let tag = r.get("tag_name").and_then(|v| v.as_str())?;
-            let v = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
-            Some((v, r))
-        })
-        .collect();
-    parsed.sort_by(|a, b| b.0.cmp(&a.0));
-    parsed.into_iter().map(|(_, r)| r).collect()
-}
-
-/// 按通道从 Releases 列表中选取目标发布（纯函数，便于单测）
-///
-/// 过滤草稿；`Stable` 仅保留非预发布，`Prerelease` 仅保留 prerelease=true，
-/// `All` 全保留；返回 semver 最高的候选（tag 无法解析的条目跳过），
-/// 无候选返回 `None`。
-fn select_release_for_channel(
+/// 按通道筛出可用的版本标签，过滤草稿并按 semver 降序排序。
+fn releases_for_channel(
     releases: &[serde_json::Value],
     channel: UpdateChannel,
-) -> Option<&serde_json::Value> {
-    releases
+) -> Vec<&serde_json::Value> {
+    let mut candidates: Vec<_> = releases
         .iter()
         .filter(|r| !r.get("draft").and_then(|v| v.as_bool()).unwrap_or(false))
         .filter(|r| {
@@ -560,8 +531,9 @@ fn select_release_for_channel(
                 .ok()
                 .map(|v| (v, r))
         })
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, r)| r)
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().map(|(_, r)| r).collect()
 }
 
 /// 从资产文件名推断平台键（`"{os}-{arch}"`，G11）
@@ -1051,9 +1023,9 @@ mod tests {
         assert!(releases_list_url("not a url").is_none());
     }
 
-    /// 通道选取：测试版仅取 prerelease、全通道取 semver 最高、草稿一律跳过
+    /// 通道选取与回退共用同一份 semver 降序候选列表。
     #[test]
-    fn test_select_release_for_channel() {
+    fn test_releases_for_channel() {
         let releases: Vec<serde_json::Value> = [
             // 创建时间序（GitHub 列表顺序）：最新创建的是旧版本号 → 必须按 semver 取最大
             r#"{"tag_name": "v5.0.0-alpha.7", "prerelease": true, "draft": false}"#,
@@ -1068,49 +1040,23 @@ mod tests {
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
 
-        // 正式版：semver 最高的非草稿非预发布 → v5.0.0（5.1.0-beta.1 是预发布不入选）
-        let stable = select_release_for_channel(&releases, UpdateChannel::Stable).unwrap();
-        assert_eq!(stable["tag_name"], "v5.0.0");
-
-        // 测试版：仅预发布中 semver 最高 → v5.1.0-beta.1
-        let pre = select_release_for_channel(&releases, UpdateChannel::Prerelease).unwrap();
-        assert_eq!(pre["tag_name"], "v5.1.0-beta.1");
-
-        // 全通道：正式 + 预发布一起比 → v5.1.0-beta.1
-        let all = select_release_for_channel(&releases, UpdateChannel::All).unwrap();
-        assert_eq!(all["tag_name"], "v5.1.0-beta.1");
-
-        // 测试版通道下无预发布 → None（调用方回退正式版清单）
-        let stable_only = vec![
-            serde_json::from_str::<serde_json::Value>(
-                r#"{"tag_name": "v5.0.0", "prerelease": false, "draft": false}"#,
-            )
-            .unwrap(),
-        ];
-        assert!(select_release_for_channel(&stable_only, UpdateChannel::Prerelease).is_none());
-        // 空列表 → None
-        assert!(select_release_for_channel(&[], UpdateChannel::All).is_none());
-    }
-
-    /// 全列表 semver 降序：过滤草稿与 tag 无法解析的条目
-    #[test]
-    fn test_releases_sorted_by_version_desc() {
-        let releases: Vec<serde_json::Value> = [
-            r#"{"tag_name": "v1.0.0", "draft": false}"#,
-            r#"{"tag_name": "v9.0.0", "draft": false}"#,
-            r#"{"tag_name": "v3.0.0", "draft": true}"#, // 草稿排除
-            r#"{"tag_name": "legacy", "draft": false}"#, // 无法解析排除
-            r#"{"tag_name": "v2.0.0", "draft": false}"#,
-        ]
-        .iter()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-        let ordered = releases_sorted_by_version_desc(&releases);
-        let tags: Vec<&str> = ordered
-            .iter()
-            .map(|r| r["tag_name"].as_str().unwrap())
-            .collect();
-        assert_eq!(tags, vec!["v9.0.0", "v2.0.0", "v1.0.0"]);
+        for (channel, expected) in [
+            (UpdateChannel::Stable, vec!["v5.0.0"]),
+            (
+                UpdateChannel::Prerelease,
+                vec!["v5.1.0-beta.1", "v5.0.0-alpha.7"],
+            ),
+            (
+                UpdateChannel::All,
+                vec!["v5.1.0-beta.1", "v5.0.0", "v5.0.0-alpha.7"],
+            ),
+        ] {
+            let tags: Vec<_> = releases_for_channel(&releases, channel)
+                .into_iter()
+                .map(|r| r["tag_name"].as_str().unwrap())
+                .collect();
+            assert_eq!(tags, expected);
+        }
     }
 
     // ============ 回环 mock：候选回退与限流口径 ============
@@ -1185,9 +1131,9 @@ mod tests {
         }
     }
 
-    /// 最高候选缺平台资产 → 回退次高候选（P1 实锤项回归：此前直接失败不回退）
+    /// 最高候选缺平台资产时，仅尝试当前通道内的更低版本。
     #[tokio::test]
-    async fn fetch_manifest_for_channel_falls_back_to_next_candidate() {
+    async fn fetch_manifest_for_channel_falls_back_within_channel() {
         // 先绑定端口拿到地址，让"次高候选"的 .sha256 伴随文件指向本 mock
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1198,10 +1144,9 @@ mod tests {
                 route_get(move || {
                     let sha_url = sha_url.clone();
                     async move {
-                        // 最高候选（正式 + 预发布各一）都没有当前平台资产；
-                        // 次高候选资产齐备且带 .sha256 伴随文件
+                        // 正式版高于低版本测试版，二者都提供当前平台包。
                         let good = serde_json::json!({
-                            "tag_name": "v2.0.0",
+                            "tag_name": "v8.0.0",
                             "prerelease": false,
                             "draft": false,
                             "assets": [
@@ -1216,34 +1161,31 @@ mod tests {
                                 },
                             ],
                         });
-                        let bad_stable = serde_json::json!({
-                            "tag_name": "v9.0.0",
-                            "prerelease": false,
-                            "draft": false,
-                            "assets": [
-                                {"name": "tool.zip", "browser_download_url": format!("http://{addr}/tool.zip")},
-                            ],
-                        });
+                        let mut good_pre = good.clone();
+                        good_pre["tag_name"] = serde_json::json!("v2.0.0-beta.1");
+                        good_pre["prerelease"] = serde_json::json!(true);
                         let bad_pre = serde_json::json!({
                             "tag_name": "v9.5.0-beta.1",
                             "prerelease": true,
                             "draft": false,
                             "assets": [],
                         });
-                        axum::Json(serde_json::json!([bad_stable, bad_pre, good]))
+                        axum::Json(serde_json::json!([good_pre, bad_pre, good]))
                     }
                 }),
             )
             .route(
                 "/pkg.zip.sha256",
-                route_get(|| async { "a0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }),
+                route_get(|| async {
+                    "a0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                }),
             );
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         let client = loopback_client();
 
-        // 全通道：最高正式版缺资产 → 落到 v2.0.0
+        // 全通道允许回退到正式版。
         let manifest = fetch_manifest_for_channel(
             &client,
             &format!("http://{addr}/repos/o/r/releases/latest"),
@@ -1251,10 +1193,9 @@ mod tests {
         )
         .await
         .expect("最高候选缺资产应回退次高候选");
-        assert_eq!(manifest.version, Version::parse("2.0.0").unwrap());
+        assert_eq!(manifest.version, Version::parse("8.0.0").unwrap());
 
-        // 测试版通道：最高预发布缺资产 → 继续降序迭代，落到正式版 v2.0.0
-        //（回退口径不区分通道类型，见 fetch_manifest_for_channel doc comment）
+        // 测试版通道跳过更高的正式版。
         let manifest = fetch_manifest_for_channel(
             &client,
             &format!("http://{addr}/repos/o/r/releases/latest"),
@@ -1262,7 +1203,7 @@ mod tests {
         )
         .await
         .expect("预发布候选缺资产应回退更低候选");
-        assert_eq!(manifest.version, Version::parse("2.0.0").unwrap());
+        assert_eq!(manifest.version, Version::parse("2.0.0-beta.1").unwrap());
     }
 
     /// 列表请求命中限流（403 + 配额耗尽头）→ 带 retry_after 的 RateLimited，
