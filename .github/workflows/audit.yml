@@ -40,7 +40,7 @@ jobs:
       # cargo-audit 是独立二进制（直接解析 Cargo.lock 并查询 RustSec advisory DB），
       # 不需要 Rust 工具链；工具版本随 install-action 取最新（审计工具应跟最新漏洞库）
       - name: 安装 cargo-audit
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-audit
 

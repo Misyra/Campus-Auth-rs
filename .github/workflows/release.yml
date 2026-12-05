@@ -147,7 +147,7 @@ jobs:
       # cargo install：后者从源码编译要数分钟，rust-cache 只省二次编译，缓存 miss
       # 时六矩阵各付一次全量编译
       - name: 安装 cargo-auditable
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-auditable
 
