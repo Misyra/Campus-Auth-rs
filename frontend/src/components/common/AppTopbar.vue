@@ -4,7 +4,7 @@
 // 搜索（命令面板入口）、通知中心、主题切换；监控开关已移入仪表盘首页
 // （「启动检测」按钮），顶栏只承担全局导航动作。
 
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AppPopover from "./AppPopover.vue";
 import IconApp from "./IconApp.vue";
@@ -29,6 +29,12 @@ const { quitApp } = useUi();
 const { appearance, getEffectiveTheme } = useAppearance();
 const { openPalette } = useCommandPalette();
 const { query: settingsQuery } = useSettingsSearch();
+const settingsSearchInput = ref<HTMLInputElement | null>(null);
+
+function clearSettingsSearch(): void {
+  settingsQuery.value = "";
+  settingsSearchInput.value?.focus({ preventScroll: true });
+}
 
 /** 设置路由下顶栏搜索即本页过滤器（与设置搜索合并为一个入口） */
 const isSettingsRoute = computed(() => String(route.name ?? "").startsWith("settings"));
@@ -55,7 +61,9 @@ const reconnectHint = computed(() => {
 });
 
 const pageTitle = computed(() => (route.meta.title as string) || "认证喵");
-const compactPageTitle = computed(() => pageTitle.value.split(" · ").pop() || pageTitle.value);
+const compactPageTitle = computed(() =>
+  route.name === "tasks-ai" ? "AI 生成" : pageTitle.value.split(" · ").pop() || pageTitle.value,
+);
 const showDirty = computed(() => dirty.value && String(route.name).startsWith("settings"));
 
 function onActionClick(action: NotificationAction | null): void {
@@ -96,12 +104,14 @@ function onNotifOpen(open: boolean): void {
       <div v-if="isSettingsRoute" class="topbar-search topbar-search--input">
         <IconApp name="search" />
         <input
+          ref="settingsSearchInput"
           v-model="settingsQuery"
           type="text"
           class="topbar-search-input"
           placeholder="搜索设置项、说明或分区标题"
           aria-label="搜索设置"
           autocomplete="off"
+          @keydown.esc="!$event.isComposing && clearSettingsSearch()"
         />
         <button
           v-if="settingsQuery"
@@ -109,7 +119,7 @@ function onNotifOpen(open: boolean): void {
           class="topbar-search-clear"
           aria-label="清空搜索"
           title="清空搜索"
-          @click="settingsQuery = ''"
+          @click="clearSettingsSearch"
         >
           <IconApp name="close" />
         </button>

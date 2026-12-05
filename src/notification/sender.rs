@@ -10,10 +10,9 @@
 //!
 //! # os 通道特殊口径
 //!
-//! 系统通知（`NotificationChannel::Os`）走 `notify-rust`（Windows toast /
-//! macOS 通知中心 / Linux freedesktop 三平台统一实现）：调用属**阻塞 IO**
-//! （winrt/freedesktop 可能百 ms 级），包在 [`tokio::task::spawn_blocking`]
-//! 里执行，外层再套共字段 `timeout_seconds` 超时——超时即放弃该次通知。
+//! Windows 与 Linux 的系统通知经 `notify-rust` 在阻塞线程池执行。
+//! macOS 经独立通知助手检查系统权限并提交，只有手动测试时才申请权限。
+//! 外层统一用 `timeout_seconds` 限制等待时间。
 //! 失败**静默且不重试**：无桌面会话 / 权限拒绝 / SSH 环境下重发同样失败，
 //! 系统通知重试无意义，与 webhook 等远端通道的瞬时网络错误语义不同。
 //! 安卓构建不编译 `notify-rust`（无桌面通知基础设施，依赖门为
@@ -27,7 +26,7 @@
 //! 归类为不含 URL 的短语；需要展示 URL 的地方（测试端点响应）经
 //! [`sanitize_url`] 去 query/userinfo/fragment。
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use crate::config::NotificationChannel;
 
@@ -39,11 +38,11 @@ const BARK_DEFAULT_SERVER: &str = "https://api.day.app";
 const SERVERCHAN_BASE: &str = "https://sctapi.ftqq.com";
 /// 出站请求 User-Agent
 const USER_AGENT: &str = concat!("Campus-Auth/", env!("CARGO_PKG_VERSION"));
-/// 系统通知应用名（Windows toast / macOS 通知中心 / Linux freedesktop 展示用）
+/// 系统通知应用名（Windows / Linux）。
 ///
 /// 仅非安卓的生产构建存在（测试构建走 `os_stub` 桩、安卓构建无 `notify-rust`，
 /// 均不触达）
-#[cfg(all(not(test), not(target_os = "android")))]
+#[cfg(all(not(test), not(any(target_os = "android", target_os = "macos"))))]
 const OS_NOTIFICATION_APP_NAME: &str = "认证喵";
 
 /// Windows toast 的固定 AUMID（AppUserModelID，应用归属标识）
@@ -91,6 +90,7 @@ static OS_STUB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// 测试构建替换为桩（见 `os_stub`）：真弹桌面通知会打扰用户且依赖桌面会话，
 /// 测试只覆盖分派 / 超时 / 失败静默路径。失败返回脱敏短语（notify-rust 的
 /// 错误文本不含远端凭据，但保持与其他通道一致的短语风格）。
+#[cfg(any(test, not(target_os = "macos")))]
 fn show_os_notification_blocking(title: &str, body: &str) -> Result<(), String> {
     #[cfg(test)]
     {
@@ -108,18 +108,14 @@ fn show_os_notification_blocking(title: &str, body: &str) -> Result<(), String> 
             .clone()
             .map_or(Ok(()), Err);
     }
-    #[cfg(all(not(test), not(target_os = "android")))]
+    #[cfg(all(not(test), not(any(target_os = "android", target_os = "macos"))))]
     {
         let mut notification = notify_rust::Notification::new();
         notification
             .summary(title)
             .body(body)
             .appname(OS_NOTIFICATION_APP_NAME);
-        // Windows：归属由 AUMID 决定，必须显式指定（见常量 doc）；macOS 的
-        // notify-rust 经 NSUserNotification 投递、归属取当前进程的 bundle 标识，
-        // 裸二进制（非 .app bundle 分发）下系统以 Finder 名义展示——修正需要
-        // bundle 分发（超出口径，成文不修）；Linux freedesktop 读 appname，
-        // 上方已设置
+        // Windows 归属由 AUMID 决定，Linux freedesktop 读取 appname。
         #[cfg(target_os = "windows")]
         notification.app_id(OS_NOTIFICATION_WINDOWS_AUMID);
         notification
@@ -221,11 +217,17 @@ pub fn sanitize_error_text(text: &str) -> String {
 }
 
 /// 单次发送（不重试）。错误信息已脱敏。
+///
+/// 仅用户手动测试系统通知时，允许 macOS 发起授权。
 pub async fn send_once(
     channel: &NotificationChannel,
     message: &MessageContent,
     timeout: Duration,
+    base_path: &Path,
+    request_system_permission: bool,
 ) -> Result<(), String> {
+    #[cfg(any(test, not(target_os = "macos")))]
+    let _ = (base_path, request_system_permission);
     match channel {
         NotificationChannel::Webhook {
             url,
@@ -305,18 +307,22 @@ pub async fn send_once(
             finish_response(response).await
         }
         NotificationChannel::Os { .. } => {
-            // 系统通知调用是阻塞 IO（winrt/freedesktop 可能百 ms 级），移入专用
-            // 阻塞线程池执行，绝不占用异步工作线程；外层 timeout 让共字段
-            // timeout_seconds 生效——超时即放弃该次通知（阻塞线程无法强杀，
-            // 自然结束后其结果随 JoinHandle 被丢弃）
             let (title, body) = template::os_body(message);
-            let handle =
-                tokio::task::spawn_blocking(move || show_os_notification_blocking(&title, &body));
-            match tokio::time::timeout(timeout, handle).await {
-                Ok(Ok(result)) => result,
-                // 阻塞任务 panic：join 错误只留短语（不透出 panic 现场细节）
-                Ok(Err(join_err)) => Err(format!("系统通知任务异常终止: {join_err}")),
-                Err(_) => Err("系统通知超时".to_string()),
+            #[cfg(all(not(test), target_os = "macos"))]
+            {
+                super::macos::send(base_path, &title, &body, timeout, request_system_permission)
+                    .await
+            }
+            #[cfg(any(test, not(target_os = "macos")))]
+            {
+                let handle = tokio::task::spawn_blocking(move || {
+                    show_os_notification_blocking(&title, &body)
+                });
+                match tokio::time::timeout(timeout, handle).await {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(join_err)) => Err(format!("系统通知任务异常终止: {join_err}")),
+                    Err(_) => Err("系统通知超时".to_string()),
+                }
             }
         }
     }
@@ -402,6 +408,7 @@ pub async fn send_with_retry(
     message: &MessageContent,
     policy: &RetryPolicy,
     clock: &dyn RetryClock,
+    base_path: &Path,
 ) -> Result<(), String> {
     let timeout = Duration::from_secs(channel.timeout_seconds().max(1) as u64);
     // os 通道固定单次：RetryPolicy 的退避节奏对它无意义
@@ -412,7 +419,7 @@ pub async fn send_with_retry(
     };
     let mut last_error = String::new();
     for attempt in 0..total {
-        match send_once(channel, message, timeout).await {
+        match send_once(channel, message, timeout, base_path, false).await {
             Ok(()) => return Ok(()),
             Err(err) => {
                 last_error = err;
@@ -530,7 +537,14 @@ mod tests {
         };
         // 打不通的本地端口：每次尝试都连接失败（快）
         let channel = webhook("http://127.0.0.1:1/hook");
-        let result = send_with_retry(&channel, &message(), &policy, clock.as_ref()).await;
+        let result = send_with_retry(
+            &channel,
+            &message(),
+            &policy,
+            clock.as_ref(),
+            Path::new("."),
+        )
+        .await;
         assert!(result.is_err(), "坏目标必须失败");
         assert_eq!(
             *clock.delays_ms.lock().unwrap(),
@@ -553,6 +567,7 @@ mod tests {
             &message(),
             &RetryPolicy::single_shot(),
             clock.as_ref(),
+            Path::new("."),
         )
         .await;
         assert!(result.is_err());
@@ -592,6 +607,7 @@ mod tests {
             &message(),
             &RetryPolicy::single_shot(),
             &RealClock,
+            Path::new("."),
         )
         .await;
         assert!(result.is_ok(), "桩默认成功: {result:?}");
@@ -613,7 +629,14 @@ mod tests {
             max_attempts: 3,
             base_interval: Duration::from_millis(500),
         };
-        let result = send_with_retry(&os_channel(5), &message(), &policy, clock.as_ref()).await;
+        let result = send_with_retry(
+            &os_channel(5),
+            &message(),
+            &policy,
+            clock.as_ref(),
+            Path::new("."),
+        )
+        .await;
         assert!(result.is_err(), "桩注入失败必须以 Err 透出");
         assert!(
             result.unwrap_err().contains("无桌面会话"),
@@ -641,6 +664,7 @@ mod tests {
             &message(),
             &RetryPolicy::single_shot(),
             &RealClock,
+            Path::new("."),
         )
         .await;
         let elapsed = started.elapsed();

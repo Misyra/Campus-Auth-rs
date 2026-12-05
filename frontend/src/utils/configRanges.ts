@@ -23,6 +23,12 @@ export interface NumericRange {
   label: string;
 }
 
+/** 阻断保存的数值校验错误，可按绑定路径定位对应控件。 */
+export interface ConfigRangeError {
+  binding: string;
+  message: string;
+}
+
 export const CONFIG_RANGES: Record<string, NumericRange> = {
   "browser.timeout": { min: 1, max: 120, label: "浏览器操作超时（秒）" },
   "browser.navigation_timeout": { min: 3, max: 120, label: "页面导航超时（秒）" },
@@ -71,10 +77,10 @@ function isPlainNumber(v: unknown): v is number {
  * 值为 `undefined` 时视为"该字段不在本次表单里"，跳过——不把缺失当非法。
  */
 export function validateRangeValues(values: Readonly<Record<string, unknown>>): {
-  errors: string[];
+  errors: ConfigRangeError[];
   warnings: string[];
 } {
-  const errors: string[] = [];
+  const errors: ConfigRangeError[] = [];
   const warnings: string[] = [];
 
   for (const [key, range] of Object.entries(CONFIG_RANGES)) {
@@ -83,14 +89,14 @@ export function validateRangeValues(values: Readonly<Record<string, unknown>>): 
     if (value === undefined) continue;
 
     if (!isPlainNumber(value) || !Number.isInteger(value)) {
-      errors.push(`${range.label}必须是整数`);
+      errors.push({ binding: key, message: `${range.label}必须是整数` });
       continue;
     }
 
     // 端口是唯一"越界必然起不来"的字段，故它越界算硬错误
     if (key === "app_settings.port") {
       if (value < range.min || value > range.max) {
-        errors.push(`${range.label}必须在 ${range.min}-${range.max} 之间`);
+        errors.push({ binding: key, message: `${range.label}必须在 ${range.min}-${range.max} 之间` });
       } else if (value < PRIVILEGED_PORT_BELOW) {
         warnings.push(
           `${range.label}低于 ${PRIVILEGED_PORT_BELOW}，多数系统需要管理员权限才能监听`,

@@ -34,12 +34,14 @@
 }
 
 @media (max-width: 768px) {
+  :root { --mobile-nav-height: calc(72px + env(safe-area-inset-bottom, 0px)); }
+
   .page-title-full { display: none; }
   .page-title-compact { display: inline; }
   .sidebar {
     inset: auto 0 0;
     width: 100%;
-    height: calc(72px + env(safe-area-inset-bottom, 0px));
+    height: var(--mobile-nav-height);
     padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
     border-right: none;
     border-top: 1px solid var(--border);
@@ -85,7 +87,7 @@
 
   .main-content {
     margin-left: 0;
-    height: calc(100dvh - 72px - env(safe-area-inset-bottom, 0px));
+    height: calc(100dvh - var(--mobile-nav-height));
   }
 
   .top-bar {
@@ -132,25 +134,6 @@
     scrollbar-gutter: auto;
   }
 
-  /* 任务表脚部的操作提示在窄屏折成两行（与计数挤在一起），只留计数一行 */
-  .tsk-foot > .tsk-spacer,
-  .tsk-foot > span:last-child {
-    display: none;
-  }
-
-  /* 日志行四列在窄屏下折为两行：时间+徽章一行，消息独占一行，避免挤出视口 */
-  .log-entry {
-    grid-template-columns: auto 1fr;
-    grid-template-areas:
-      "time meta"
-      "msg msg";
-  }
-
-  .log-entry .log-time { grid-area: time; }
-  .log-entry .log-level-badge,
-  .log-entry .log-source-badge { grid-area: meta; }
-  .log-entry .log-content { grid-area: msg; }
-
   .debug-screenshot-container {
     min-height: 200px;
   }
@@ -190,6 +173,10 @@
     max-height: 92dvh;
   }
 
+  .modal-footer {
+    padding-bottom: calc(var(--space-md) + env(safe-area-inset-bottom, 0px));
+  }
+
   /* 仓库导入双栏窄屏改为纵排，避免 360px 下挤窄 */
   .repo-import-body {
     flex-direction: column;
@@ -204,7 +191,7 @@
   .toast {
     left: 16px;
     right: 16px;
-    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--mobile-nav-height) + 12px);
   }
 
   .notification-dropdown {
@@ -226,8 +213,7 @@
 }
 
 @media (max-width: 360px) {
-  .top-bar { padding: 12px; }
+  .top-bar { padding: 12px; column-gap: var(--space-xs); }
   .top-actions > .btn { width: 40px; min-width: 40px; padding: 8px; }
-  .monitor-action-label { display: none; }
   .dashboard-page .stat-icon { display: none; }
 }

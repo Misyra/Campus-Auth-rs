@@ -131,6 +131,14 @@ pub struct ProfileImportData {
     pub legacy_http_config_dropped: bool,
 }
 
+/// 网络检测的用户授权参数。
+#[derive(Deserialize)]
+pub struct ProfileDetectQuery {
+    /// 发起 macOS 读取 Wi-Fi 名称所需的系统授权。
+    #[serde(default)]
+    pub request_wifi_access: bool,
+}
+
 /// POST /api/profiles/detect 响应载荷
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ProfileDetectData {
@@ -138,6 +146,10 @@ pub struct ProfileDetectData {
     pub gateway_ip: Option<String>,
     /// 检测到的 WiFi SSID（未检测到时为 null）
     pub ssid: Option<String>,
+    /// macOS 读取 Wi-Fi 名称所需的定位授权状态。
+    pub wifi_location_access: Option<crate::network::detect::WifiLocationAccess>,
+    /// 当前 Web 控制台能否在 Mac 上发起定位授权。
+    pub can_request_wifi_access: bool,
     /// 匹配到的方案 ID（无匹配时为 null）
     pub matched_profile_id: Option<String>,
     /// 匹配到的方案名称（无匹配时为 null）
@@ -156,8 +168,10 @@ pub struct AutoSwitchData {
 /// POST /api/profiles/{id}/config-session/start 响应载荷
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ConfigSessionStartData {
-    /// 配置浏览器是否已拉起且录制已开启（成功响应恒为 true）
+    /// 配置浏览器已拉起（成功响应恒为 true）。
     pub started: bool,
+    /// 本次会话标识，用于在结算时确认仍是同一会话。
+    pub session_id: String,
 }
 
 /// `crate::config::schema::RecordedAction` 的线格式镜像声明（与 Worker 录制契约
@@ -194,8 +208,7 @@ pub struct ConfigSessionStopData {
     pub recorded_count: u64,
     /// 动作数超出 Worker 单次上限（50 条）被截断
     pub truncated: bool,
-    /// 方案的持久会话开关：apply=true（缺省）且非 discard 恒为 true（写回后的值），
-    /// 其余情况回方案当前值（未写回，不虚报）
+    /// 全局持久会话开关的当前值。
     pub persistent_session_enabled: bool,
     /// 本次会话录制的动作数组（informational：无论 discard 与否、apply 与否，
     /// Worker 回包携带即返回——已过凭据等值归一，值与方案凭据恒等时替换为
@@ -207,12 +220,12 @@ pub struct ConfigSessionStopData {
 /// POST /api/profiles/{id}/config-session/start 查询参数
 #[derive(Deserialize, ToSchema)]
 pub struct ConfigSessionStartQuery {
-    /// `true`（缺省）为录制配置会话（注入录制器，stop 可落盘录制）；
-    /// `false` 为**自由浏览**模式：同样拉起 headed 持久浏览器并导航到门户地址，
-    /// 但不注入录制器——供已启用持久会话的方案单独打开浏览器手动登录（勾选
-    /// 门户「记住密码」），用完直接关窗即结束（幽灵收尾口径与录制会话一致）
+    /// 是否启用录制器。自由浏览传 false。
     #[serde(default = "true_default")]
     pub record: bool,
+    /// 仅捕获一个登录点击，供浏览器设置使用。
+    #[serde(default)]
+    pub click_only: bool,
 }
 
 /// `serde(default)` 需要的 `true` 常量函数（保持缺省录制口径）
@@ -251,10 +264,6 @@ pub struct ProfileCreateBody {
     pub active_http_task: Option<String>,
     /// 脚本渠道绑定的脚本任务 ID（空 = 未绑定，脚本登录不可用）
     pub active_script_task: Option<String>,
-    /// 是否启用持久浏览器会话（门户「记住密码」模式）；缺省不启用。
-    /// 录制动作（recorded_actions）不进创建/更新通道：它只由配置会话
-    /// stop 端点写回，本字段只承载开关
-    pub persistent_session_enabled: Option<bool>,
 }
 
 /// 所有保存路径共用的出口校验；任意脚本无法由本程序强制绑定网卡。
@@ -393,13 +402,6 @@ pub struct ProfileUpdateBody {
     pub active_http_task: Option<String>,
     /// 脚本渠道绑定的脚本任务 ID（空 = 未绑定，脚本登录不可用）
     pub active_script_task: Option<String>,
-    /// 是否启用持久浏览器会话（门户「记住密码」模式）；仅显式出现时覆盖。
-    ///
-    /// **录制动作（recorded_actions）刻意不进本请求体**：它是配置会话
-    /// stop 端点写回的编排产物，不是用户手编字段。serde 对未知字段静默
-    /// 忽略（无 `deny_unknown_fields`），前端即使把编辑器全文回传也碰不到
-    /// 它（守护测试钉住该行为）
-    pub persistent_session_enabled: Option<bool>,
 }
 
 /// POST /api/profiles/switch 请求体：要切换到的目标 Profile ID
@@ -801,9 +803,6 @@ pub async fn create_profile(
     if let Some(active_script_task) = body.active_script_task {
         profile.active_script_task = active_script_task;
     }
-    if let Some(persistent_session_enabled) = body.persistent_session_enabled {
-        profile.persistent_session_enabled = persistent_session_enabled;
-    }
     if let Some(network) = body.network {
         network.validate().map_err(ApiError::BadRequest)?;
         profile.network = Some(network);
@@ -910,9 +909,6 @@ pub async fn update_profile(
                     }
                     if let Some(active_script_task) = body.active_script_task {
                         profile.active_script_task = active_script_task;
-                    }
-                    if let Some(persistent_session_enabled) = body.persistent_session_enabled {
-                        profile.persistent_session_enabled = persistent_session_enabled;
                     }
                     if let Some(network) = body.network {
                         network.validate()?;
@@ -1023,42 +1019,48 @@ pub async fn switch_profile(
 /// POST /api/profiles/detect — 检测当前网络环境并自动匹配 Profile
 ///
 /// 复用 ProfileService.detect_matching_profile 做网关 IP / WiFi SSID 匹配，
-/// 支持 AND/OR 匹配逻辑。
+/// 网关和 SSID 都填写时须同时匹配。
 #[utoipa::path(
     post,
     path = "/api/profiles/detect",
     operation_id = "post_api_profiles_detect",
     tag = "profiles",
+    params(("request_wifi_access" = Option<bool>, Query, description = "在回环监听的 macOS 控制台主动请求读取 Wi-Fi 名称所需的定位授权")),
     responses(
         (status = 200, description = "网关 IP / SSID 检测结果与匹配到的方案（无匹配时对应字段为 null）", body = DataEnvelope<ProfileDetectData>),
-        (status = 500, description = "网关或 SSID 检测失败", body = ErrorResponse),
+        (status = 500, description = "网关和 SSID 检测均失败", body = ErrorResponse),
     )
 )]
 pub async fn detect_profile(
-    State(profiles): State<Arc<dyn ProfileApi>>,
+    State(state): State<crate::web::state::AppState>,
+    Query(query): Query<ProfileDetectQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    // 只有本机控制台上的明确操作可以触发桌面系统弹窗。
+    let local_console = state.host_policy == crate::web::host::HostPolicy::LoopbackOnly;
     let detector = crate::network::detect::create_detector();
-    let gateways = detector
-        .default_gateways()
-        .await
-        .map_err(|e| ApiError::Internal(format!("网关检测失败: {e}")))?;
-    let ssid = detector
-        .current_ssid()
-        .await
-        .map_err(|e| ApiError::Internal(format!("SSID 检测失败: {e}")))?;
-    let gateway_ip = gateways.first().map(|g| g.to_string()).unwrap_or_default();
-    // 复用匹配逻辑（gateway_ip + wifi_ssid AND/OR）
-    let matched = profiles.detect_matching_profile(&gateway_ip, ssid.as_deref().unwrap_or(""));
-    // 按 id 查询 profile 名称，供前端优先展示（matched 为 None 时为 Null）
-    let matched_profile_name = match &matched {
-        Some(id) => profiles.get_profile(id).ok().map(|p| Value::String(p.name)),
-        None => None,
-    };
-    Ok(data(serde_json::json!({
-        "gateway_ip": if gateway_ip.is_empty() { Value::Null } else { Value::String(gateway_ip) },
-        "ssid": ssid,
-        "matched_profile_id": matched.map(Value::String).unwrap_or(Value::Null),
-        "matched_profile_name": matched_profile_name.unwrap_or(Value::Null),
+    let (gateways, wifi) = crate::network::detect::detect_profile_network(
+        detector.as_ref(),
+        local_console && query.request_wifi_access,
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("网络匹配检测失败: {e}")))?;
+    let gateway_ip = gateways.first().map(std::string::ToString::to_string);
+    let matched_profile_id = state.profiles.detect_matching_profile(
+        gateway_ip.as_deref().unwrap_or(""),
+        wifi.ssid.as_deref().unwrap_or(""),
+    );
+    let matched_profile_name = matched_profile_id
+        .as_deref()
+        .and_then(|id| state.profiles.get_profile(id).ok())
+        .map(|profile| profile.name);
+    Ok(data(serde_json::json!(ProfileDetectData {
+        gateway_ip,
+        ssid: wifi.ssid,
+        wifi_location_access: wifi.location_access,
+        can_request_wifi_access: local_console
+            && wifi.location_access == Some(crate::network::detect::WifiLocationAccess::Required),
+        matched_profile_id,
+        matched_profile_name,
     })))
 }
 
@@ -1087,24 +1089,129 @@ pub async fn auto_switch(
     })))
 }
 
+/// 全局持久浏览器会话状态。
+#[derive(Serialize, ToSchema)]
+pub struct PersistentBrowserSessionData {
+    /// 是否启用所有浏览器登录共用的持久会话。
+    pub enabled: bool,
+    /// 当前全局录制动作数。
+    pub recorded_count: usize,
+    /// 可从浏览器设置继续操作的会话。
+    pub active_session: Option<PersistentBrowserActiveSessionData>,
+}
+
+/// 浏览器设置可恢复的会话模式。
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistentBrowserSessionMode {
+    /// 打开浏览器手动登录。
+    Browse,
+    /// 单独录制登录点击。
+    Click,
+}
+
+/// 浏览器设置页恢复操作需要的会话摘要。
+#[derive(Serialize, ToSchema)]
+pub struct PersistentBrowserActiveSessionData {
+    /// 启动会话时使用的方案。
+    pub profile_id: String,
+    /// 结算时使用的会话标识。
+    pub session_id: String,
+    /// 会话操作模式。
+    pub mode: PersistentBrowserSessionMode,
+}
+
+/// 更新全局持久会话开关。
+#[derive(Deserialize, ToSchema)]
+pub struct PersistentBrowserSessionBody {
+    /// 是否启用持久会话。
+    pub enabled: bool,
+}
+
+/// 读取开关、录制数量和可继续操作的持久会话。
+#[utoipa::path(
+    get,
+    path = "/api/browser/persistent-session",
+    tag = "config",
+    responses((status = 200, description = "全局持久会话状态", body = DataEnvelope<PersistentBrowserSessionData>))
+)]
+pub async fn get_persistent_browser_session(
+    State(config): State<Arc<dyn ConfigApi>>,
+    State(bridge): State<Arc<dyn BridgeApi>>,
+) -> Json<Value> {
+    persistent_browser_session_response(config.as_ref(), bridge.as_ref())
+}
+
+/// 保存全局持久会话开关。
+#[utoipa::path(
+    put,
+    path = "/api/browser/persistent-session",
+    tag = "config",
+    request_body = PersistentBrowserSessionBody,
+    responses(
+        (status = 200, description = "全局持久会话状态", body = DataEnvelope<PersistentBrowserSessionData>),
+        (status = 500, description = "保存或重载配置失败", body = ErrorResponse)
+    )
+)]
+pub async fn set_persistent_browser_session(
+    State(config): State<Arc<dyn ConfigApi>>,
+    State(bridge): State<Arc<dyn BridgeApi>>,
+    Json(body): Json<PersistentBrowserSessionBody>,
+) -> Result<Json<Value>, ApiError> {
+    config
+        .modify_settings_tx(Box::new(move |mut settings| {
+            settings.global.persistent_browser_session.enabled = body.enabled;
+            Ok(settings)
+        }))
+        .await?
+        .map_err(ApiError::BadRequest)?;
+    config.reload().await?;
+    Ok(persistent_browser_session_response(
+        config.as_ref(),
+        bridge.as_ref(),
+    ))
+}
+
+fn persistent_browser_session_response(
+    config: &dyn ConfigApi,
+    bridge: &dyn BridgeApi,
+) -> Json<Value> {
+    let runtime = config.runtime_snapshot();
+    let session = &runtime.persistent_browser_session;
+    let active_session = bridge.config_session_owner().and_then(|owner| {
+        let mode = if !owner.record {
+            PersistentBrowserSessionMode::Browse
+        } else if owner.click_only {
+            PersistentBrowserSessionMode::Click
+        } else {
+            // 完整任务录制由任务页结算，不能作为登录点击录制恢复。
+            return None;
+        };
+        Some(PersistentBrowserActiveSessionData {
+            profile_id: owner.profile_id,
+            session_id: owner.session_id,
+            mode,
+        })
+    });
+    data(serde_json::json!(PersistentBrowserSessionData {
+        enabled: session.enabled,
+        recorded_count: session.recorded_actions.len(),
+        active_session,
+    }))
+}
+
 /// POST /api/profiles/{id}/config-session/start — 启动持久配置会话（无请求体）
 ///
 /// 编排口径与登录编排的持久自动登录装配同源：
-/// - `user_data_dir`：按方案 id 拼接的持久目录（browser_profiles/<id>/），
+/// - `user_data_dir`：全局持久浏览器目录（browser_profiles/.shared/），
 ///   派发前 ensure 创建（持久目录按需创建口径）；
 /// - `portal_url`：方案浏览器导航有效地址（认证地址回退链，留空时落触发
 ///   地址，恒非空）；
 /// - `browser_settings`：整体下发运行时浏览器设置（资源路由 / 直连 / stealth
 ///   口径对齐 Worker 启动逻辑）。
 ///
-/// 两种模式（`?record=` 查询参数，缺省 `true`）：
-/// - **录制配置会话**（缺省）：headed 持久浏览器 + 注入录制器，stop 结算时
-///   录制动作与开关写回方案；
-/// - **自由浏览**（`record=false`）：同样 headed 持久浏览器并导航到门户地址，
-///   但不注入录制器——供已启用持久会话的方案单独「打开浏览器」手动登录
-///   （勾选门户「记住密码」），用完直接关窗即结束（Worker 幽灵收尾，
-///   user_data_dir 原样保留）。该模式要求方案已启用 `persistent_session_enabled`
-///   （400 拦截），stop 端点拒绝其非 discard 结算（无录制可落盘）。
+/// 自由浏览（record=false）手动登录并保留浏览器数据。浏览器设置用
+/// click_only=true 单独录制登录点击，任务录制沿用缺省的完整录制器。
 ///
 /// 占用互斥：Worker 侧同一时刻仅允许一个活跃配置会话（重复 start 回结构化
 /// 错误）；Rust 侧会话矩阵把 `profile_session_start/stop` 归为持久类命令，
@@ -1125,11 +1232,12 @@ pub async fn auto_switch(
     tag = "profiles",
     params(
         ("id" = String, Path, description = "Profile ID"),
-        ("record" = bool, Query, description = "false 时以自由浏览模式打开持久浏览器（不注入录制器），须先启用持久会话；缺省 true 为录制配置会话"),
+        ("record" = bool, Query, description = "false 时仅打开浏览器，缺省 true 启用录制器"),
+        ("click_only" = bool, Query, description = "true 时仅录制一个登录点击，要求 record=true"),
     ),
     responses(
         (status = 200, description = "配置浏览器已拉起（录制模式录制已开启；自由浏览模式不录制；会话存续期不受命令级超时约束，直到 stop）", body = DataEnvelope<ConfigSessionStartData>),
-        (status = 400, description = "非浏览器渠道（持久会话仅浏览器渠道支持），或自由浏览模式要求方案已启用持久会话", body = ErrorResponse),
+        (status = 400, description = "当前方案使用非浏览器渠道，或录制参数冲突", body = ErrorResponse),
         (status = 404, description = "方案不存在", body = ErrorResponse),
         (status = 409, description = "已有活跃配置会话（Worker 占用互斥）或会话槽位忙（在途登录/调试/重定向检测）", body = ErrorResponse),
         (status = 500, description = "持久会话目录创建失败或命令超时等内部错误", body = ErrorResponse),
@@ -1150,20 +1258,16 @@ pub async fn start_config_session(
             "持久会话仅浏览器渠道支持，请先将本方案的登录渠道切换为浏览器".into(),
         ));
     }
-    // 自由浏览模式门禁：该模式的意义就是「用已启用的持久浏览器」，未启用时
-    // 拒绝（录制模式不受此限——它是把开关打开的引导路径）
-    if !query.record && !profile.persistent_session_enabled {
-        return Err(ApiError::BadRequest(
-            "请先启用本方案的持久会话（勾选「启用持久会话」并保存）后再打开浏览器".into(),
-        ));
+    if query.click_only && !query.record {
+        return Err(ApiError::BadRequest("仅录点击模式须同时启用录制".into()));
     }
+    let rt = config.runtime_config_for_profile(&id)?;
     // portal_url / browser_settings / network 取运行时口径（含认证地址回退链与
     // 全局浏览器设置）；**network 必须随载荷下发**——bridge 的 apply_browser 在
     // 载荷无 network 键时回退**活跃方案**的出口：非活跃方案的录制/配置会话会
     // 用错出口（需代理的方案按直连开门户、无关活跃方案的坏网卡连累本会话
     // 启动）（Codex 四轮）
-    let rt = config.runtime_config_for_profile(&id)?;
-    let user_data_dir = crate::utils::paths::browser_profile_dir(&config.base_path(), &id);
+    let user_data_dir = crate::utils::paths::shared_browser_profile_dir(&config.base_path());
     // 持久目录由编排侧 ensure（登录编排同口径）：目录建不出来时 Worker 启动
     // 持久上下文必然失败，早失败早提示
     std::fs::create_dir_all(&user_data_dir).map_err(|e| {
@@ -1176,6 +1280,7 @@ pub async fn start_config_session(
         "user_data_dir": user_data_dir,
         "portal_url": rt.profile.effective_browser_login_url(),
         "record": query.record,
+        "click_only": query.click_only,
         "browser_settings": rt.browser,
         "network": rt.network,
     });
@@ -1202,32 +1307,36 @@ pub async fn start_config_session(
         .unwrap_or_default()
         .to_string();
     bridge.set_config_session_owner(crate::bridge::ConfigSessionOwner {
-        session_id,
+        session_id: session_id.clone(),
         profile_id: id.clone(),
         record: query.record,
+        click_only: query.click_only,
     });
     tracing::info!(
         profile_id = %id,
         record = query.record,
         "配置会话已启动（headed 持久浏览器）"
     );
-    Ok(data(serde_json::json!({ "started": true })))
+    Ok(data(serde_json::json!(ConfigSessionStartData {
+        started: true,
+        session_id
+    })))
 }
 
 /// POST /api/profiles/{id}/config-session/stop 查询参数
 #[derive(Deserialize, ToSchema)]
 pub struct ConfigSessionStopQuery {
-    /// 丢弃本次录制：仅关闭浏览器，**不落盘录制、不写方案**（A47 对齐决策：
+    /// 丢弃本次录制：仅关闭浏览器，不写入全局录制或开关（A47 对齐决策：
     /// 「只退出不保存」的显式出口）。录制内容仍回显真实计数与动作数组（信息无害）
     #[serde(default)]
     pub discard: bool,
-    /// 结算写盘开关（缺省 true）：非 discard 时录制动作写回方案 +
-    /// `persistent_session_enabled=true`（方案编辑器「完成配置」路径）；
-    /// `false` 仅结算会话（关浏览器、取回动作）**不写方案**——任务录制流程
-    /// 专用：录制生成浏览器任务不该顺带把方案翻成持久会话。apply=false 时
-    /// 「未录制会话拒绝非 discard」守卫放行（本就不写方案，无空录制覆盖面）
+    /// 结算写盘开关（缺省 true）：非 discard 时保存一个登录点击。
+    /// `false` 仅结算会话以生成浏览器任务，保留全局录制和开关。apply=false 时
+    /// 「未录制会话拒绝非 discard」守卫放行（本就不写全局设置，无空录制覆盖面）
     #[serde(default)]
     pub apply: Option<bool>,
+    /// 发起或恢复时读取的会话标识，用于拒绝迟到的结算操作。
+    pub session_id: Option<String>,
 }
 
 /// 录制值等值归一：fill/change 值与方案凭据恒等时替换为对应占位符
@@ -1269,33 +1378,11 @@ fn value_matches_credential(value: &str, credential: &str) -> bool {
     value == url::form_urlencoded::byte_serialize(credential.as_bytes()).collect::<String>()
 }
 
-/// POST /api/profiles/{id}/config-session/stop — 停止配置会话并结算录制
+/// 停止配置会话并处理录制。
 ///
-/// 非 discard 且 apply=true（缺省）：解析 Worker 回传的 `recorded_actions`，经
-/// 方案更新事务（与 PUT 同一 profiles_lock 临界区）一次性写回
-/// `recorded_actions + persistent_session_enabled=true`——事务化是 A47 对齐项：
-/// 并发保存同一方案不丢字段，录制不被「先 load 后 save」的陈旧快照覆盖。
-///
-/// 非 discard 且 apply=false：仅结算会话（关浏览器、取回动作）**不写方案**——
-/// 任务录制流程专用：前端要的是动作数组去生成浏览器任务，不需要「录制任务」
-/// 顺带把方案改成持久会话。响应里 `persistent_session_enabled` 回方案当前值
-/// （与 discard 的回显口径一致）。
-///
-/// discard：仅关闭浏览器取回计数与动作数组，方案保持原样（录制不落盘、开关不动）。
-///
-/// 未录制会话（自由浏览模式打开，`owner.record == false`）拒绝 apply=true（缺省）
-/// 且非 discard 的结算（400）：其回包 `recorded_actions` 恒为空数组，照单落盘会以
-/// 空数组**覆盖方案既有录制**——守卫钉死这条数据丢失路径。apply=false 不写方案、
-/// 无覆盖面，放行（取回的同样是空数组）。
-///
-/// 响应 `recorded_actions` 数组为 informational：无论 discard 与否、apply 与否，
-/// Worker 回包携带即返回——结算处先经凭据等值归一（fill/change 值与方案凭据
-/// 恒等时替换为 `{{USERNAME}}`/`{{PASSWORD}}`，见
-/// [`normalize_recorded_credential_values`]），落盘与回显同一次覆盖。
-///
-/// 超时回执时延：命令预算（[`crate::bridge::CONFIG_SESSION_STOP_TIMEOUT`]）
-/// 耗尽后可能附加至多 ~10s 槽位宽限等待（[`crate::bridge::GRACE_WAIT_DURATION`]，
-/// 见该常量处说明）。
+/// 保存登录点击时只更新全局录制。任务录制传
+/// `apply=false`，关闭浏览器并取得动作数组。放弃或结束自由浏览时保留全局配置。
+/// 调用必须提供会话启动时的方案，以校验归属并归一录制中的凭据。
 #[utoipa::path(
     post,
     path = "/api/profiles/{id}/config-session/stop",
@@ -1304,30 +1391,27 @@ fn value_matches_credential(value: &str, credential: &str) -> bool {
     params(
         ("id" = String, Path, description = "Profile ID"),
         ("discard" = bool, Query, description = "true 时仅关闭浏览器不落盘录制（缺省 false）"),
-        ("apply" = Option<bool>, Query, description = "结算写盘开关（缺省 true）：非 discard 时录制动作写回方案；false 仅结算会话不写方案，任务录制流程专用"),
+        ("apply" = Option<bool>, Query, description = "结算写盘开关（缺省 true）：非 discard 时保存一个登录点击；任务录制用 false 取回完整动作"),
+        ("session_id" = Option<String>, Query, description = "传入时只结算相符的配置会话"),
     ),
     responses(
-        (status = 200, description = "会话已结束；响应携带录制动作数组（informational，discard/apply=false 也回显）——apply=true（缺省）且非 discard 时已写回方案，apply=false 仅结算不写方案", body = DataEnvelope<ConfigSessionStopData>),
+        (status = 200, description = "会话已结束，响应携带本次录制动作。保存登录点击时仅返回该点击", body = DataEnvelope<ConfigSessionStopData>),
+        (status = 400, description = "没有登录点击可保存", body = ErrorResponse),
         (status = 404, description = "方案不存在", body = ErrorResponse),
-        (status = 409, description = "无活跃配置会话，或活跃会话属于其他方案（归属校验拒绝跨方案写盘）", body = ErrorResponse),
+        (status = 409, description = "无活跃配置会话，或活跃会话属于其他方案（归属校验确保使用录制来源方案）", body = ErrorResponse),
         (status = 500, description = "录制动作解析失败或命令超时等内部错误", body = ErrorResponse),
         (status = 503, description = "Worker 未安装或环境不可用（Worker 重启后无活跃会话的陈旧归属走 409 自愈）", body = ErrorResponse),
     )
 )]
 pub async fn stop_config_session(
     State(bridge): State<Arc<dyn BridgeApi>>,
-    State(profiles): State<Arc<dyn ProfileApi>>,
     State(config): State<Arc<dyn ConfigApi>>,
     Path(id): Path<String>,
     Query(query): Query<ConfigSessionStopQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    // 缺省 true：方案编辑器「完成配置」路径与历史调用方不动，任务录制流程显式
-    // 传 apply=false 关闭写盘副作用
     let apply = query.apply.unwrap_or(true);
-    let profile = config.load_profile(&id)?;
     // 归属校验先行：本地无记录 / 记录指向别的方案时一律不派发——占用互斥
-    // 以 Worker 为权威，但「会话属于哪个方案」只有 Rust 侧知道，跨方案
-    // 写盘必须在这里拦下
+    // 以 Worker 为权威，Rust 侧需要录制来源方案来归一凭据。
     let owner = bridge
         .config_session_owner()
         .ok_or_else(|| ApiError::Conflict("无活跃配置会话".into()))?;
@@ -1337,23 +1421,36 @@ pub async fn stop_config_session(
             owner.profile_id
         )));
     }
+    if query
+        .session_id
+        .as_deref()
+        .is_some_and(|expected| expected != owner.session_id)
+    {
+        return Err(ApiError::Conflict("配置会话已更换，请重新读取状态".into()));
+    }
     // 未录制会话（自由浏览模式）没有可落盘的录制内容，apply=true（缺省）且非
-    // discard 的结算会以空数组覆盖方案既有录制——在归属校验后、派发前拦下
+    // discard 的结算会以空数组覆盖既有全局录制——在归属校验后、派发前拦下
     // （归属保留，可改用 discard 或 apply=false 重新结算）；apply=false 本就
-    // 不写方案，无覆盖面，放行
+    // 不写全局设置，无覆盖面，放行
     if !owner.record && apply && !query.discard {
         return Err(ApiError::BadRequest(
             "本次会话以自由浏览模式打开（未录制），无可保存的录制内容；请用「仅关闭」方式结束会话"
                 .into(),
         ));
     }
+    let credentials = match config.runtime_config_for_profile(&id) {
+        Ok(runtime) => Some(runtime),
+        // 录制时的方案已经删除仍可放弃，无法归一凭据时不回显动作。
+        Err(_) if query.discard => None,
+        Err(error) => return Err(error.into()),
+    };
     let resp = bridge
-        .execute_config_session_stop(serde_json::json!({ "session_id": owner.session_id }))
+        .execute_config_session_stop(serde_json::json!({ "session_id": &owner.session_id }))
         .await?;
     // 收到 Worker 结构化回包即清归属：成功 = 会话已拆除；结构化失败 = 会话
     // 本已不存在（Worker 重启/崩溃后的陈旧归属）。仅传输层错误（上方 `?`，
     // 超时/崩溃，会话状态未知）保持归属，等下次 stop 惰性自愈
-    bridge.take_config_session_owner();
+    bridge.clear_config_session_owner(&owner.session_id);
     if !resp.result.success {
         let msg = resp
             .result
@@ -1372,7 +1469,7 @@ pub async fn stop_config_session(
         .get("truncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // Worker 返回形状即方案存储形状（RecordedAction 契约逐字对齐），解析失败
+    // Worker 返回形状即全局录制的存储形状（RecordedAction 契约逐字对齐），解析失败
     // 属于契约破裂，按内部错误处理而不静默丢录制
     let mut recorded: Vec<crate::config::schema::RecordedAction> = resp
         .result
@@ -1386,38 +1483,42 @@ pub async fn stop_config_session(
     // 等值归一先于序列化：落盘与响应回显一次覆盖（明文凭据在两处都不得留存）。
     // 凭据取 `runtime_config_for_profile` 的解密快照——解密失败时密码为空、
     // 归一按空凭据跳过（fail-open：不归一也不丢录制）
-    let credentials = config.runtime_config_for_profile(&id)?;
-    normalize_recorded_credential_values(
-        &mut recorded,
-        &credentials.profile.username,
-        &credentials.profile.password,
-    );
+    if let Some(credentials) = credentials {
+        normalize_recorded_credential_values(
+            &mut recorded,
+            &credentials.profile.username,
+            &credentials.profile.password,
+        );
+    } else {
+        recorded.clear();
+    }
+    let save_click = apply && !query.discard;
+    if save_click {
+        recorded.retain(|action| action.action_type == "click" && !action.selector.is_empty());
+        recorded.truncate(1);
+        let Some(click) = recorded.first_mut() else {
+            return Err(ApiError::BadRequest(
+                "没有录到登录点击，原录制已保留".into(),
+            ));
+        };
+        click.value = None;
+    }
     let recorded_count = recorded.len() as u64;
     // 动作数组进响应：无论 discard 与否、apply 与否，Worker 回包携带即原样返回
     // ——apply=false 的任务录制流程靠它取动作序列，省一次 GET 方案详情。
     // 序列化须在写盘分支 move 掉 recorded 之前完成
     let recorded_actions = serde_json::to_value(&recorded).unwrap_or_default();
-    let mut persistent_enabled = profile.persistent_session_enabled;
-    if !query.discard && apply {
-        let actions = recorded;
-        let result = profiles
-            .update_profile_tx(
-                &id,
-                Box::new(move |mut profile| {
-                    Box::pin(async move {
-                        profile.recorded_actions = actions;
-                        profile.persistent_session_enabled = true;
-                        Ok(profile)
-                    })
-                }),
-            )
-            .await?;
-        match result {
-            Ok(_) => persistent_enabled = true,
-            // 事务闭包在本路径无可失败校验，该分支按不可达防御处理
-            Err(msg) => return Err(ApiError::BadRequest(msg)),
-        }
+    if save_click {
+        config
+            .modify_settings_tx(Box::new(move |mut settings| {
+                settings.global.persistent_browser_session.recorded_actions = recorded;
+                Ok(settings)
+            }))
+            .await?
+            .map_err(ApiError::BadRequest)?;
+        config.reload().await?;
     }
+    let persistent_enabled = config.runtime_snapshot().persistent_browser_session.enabled;
     tracing::info!(
         profile_id = %id,
         discard = query.discard,
@@ -1455,6 +1556,7 @@ mod tests {
         profiles: Vec<ProfileData>,
         active: String,
         auto_switch: bool,
+        persistent_browser_session: crate::config::schema::PersistentBrowserSession,
         /// switch_profile 派发的 ApplyProfile 目标 ID（验证 Engine 联动）
         dispatched_apply_profile: Vec<String>,
         /// 内存任务表：只服务 `validate_login_task_binding` 的存在性 + 类型判定
@@ -1756,8 +1858,14 @@ mod tests {
             *self.owner.lock().unwrap() = Some(owner);
         }
 
-        fn take_config_session_owner(&self) -> Option<ConfigSessionOwner> {
-            self.owner.lock().unwrap().take()
+        fn clear_config_session_owner(&self, session_id: &str) {
+            let mut owner = self.owner.lock().unwrap();
+            if owner
+                .as_ref()
+                .is_some_and(|current| current.session_id == session_id)
+            {
+                *owner = None;
+            }
         }
     }
 
@@ -1771,6 +1879,10 @@ mod tests {
             SettingsData {
                 active_profile_id: inner.active.clone(),
                 auto_switch: inner.auto_switch,
+                global: crate::config::schema::GlobalConfig {
+                    persistent_browser_session: inner.persistent_browser_session.clone(),
+                    ..Default::default()
+                },
                 ..SettingsData::default()
             }
         }
@@ -1783,9 +1895,15 @@ mod tests {
             &self,
             f: Box<dyn FnOnce(SettingsData) -> Result<SettingsData, String> + Send>,
         ) -> Result<Result<(), String>, ConfigError> {
-            // profiles handler 测试不触达 settings 事务路径，按原样接受
-            let _ = f;
-            Ok(Ok(()))
+            let settings = self.load_settings_async().await;
+            match f(settings) {
+                Ok(settings) => {
+                    self.0.lock().unwrap().persistent_browser_session =
+                        settings.global.persistent_browser_session;
+                    Ok(Ok(()))
+                }
+                Err(message) => Ok(Err(message)),
+            }
         }
 
         fn load_profile(&self, id: &str) -> Result<ProfileData, ConfigError> {
@@ -1820,8 +1938,10 @@ mod tests {
         }
 
         fn runtime_snapshot(&self) -> std::sync::Arc<crate::config::RuntimeConfig> {
-            // profiles handler 测试不触达 runtime；误触时回退测试默认值而非 panic
-            std::sync::Arc::new(crate::web::routes::test_support::test_runtime_config())
+            let mut runtime = crate::web::routes::test_support::test_runtime_config();
+            runtime.persistent_browser_session =
+                self.0.lock().unwrap().persistent_browser_session.clone();
+            Arc::new(runtime)
         }
 
         fn runtime_config_for_profile(
@@ -1829,7 +1949,7 @@ mod tests {
             id: &str,
         ) -> Result<crate::config::RuntimeConfig, ConfigError> {
             let profile = self.load_profile(id)?;
-            let mut runtime = crate::web::routes::test_support::test_runtime_config();
+            let mut runtime = (*self.runtime_snapshot()).clone();
             runtime.profile.id = profile.id;
             runtime.profile.username = profile.username;
             runtime.profile.password = Zeroizing::new(profile.password);
@@ -1955,6 +2075,7 @@ mod tests {
             profiles: vec![profile_of("default"), profile_of("dorm")],
             active: "default".into(),
             auto_switch: false,
+            persistent_browser_session: Default::default(),
             dispatched_apply_profile: Vec::new(),
             tasks: vec![
                 http_task("portal-http"),
@@ -1971,6 +2092,10 @@ mod tests {
             bridge: bridge.clone(),
         };
         let app = axum::Router::new()
+            .route(
+                "/api/browser/persistent-session",
+                get(get_persistent_browser_session).put(set_persistent_browser_session),
+            )
             .route("/api/profiles", get(list_profiles))
             .route("/api/profiles/import", axum::routing::post(import_profile))
             .route("/api/profiles/{id}/export", get(export_profile))
@@ -2189,6 +2314,7 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         let resp = app
             .clone()
@@ -2217,6 +2343,7 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "other".into(),
             record: true,
+            click_only: false,
         });
         let resp = app
             .oneshot(
@@ -3554,8 +3681,8 @@ mod tests {
         // Windows 路径分隔符为反斜杠，统一按正斜杠口径断言（CI windows 矩阵）
         let user_data_dir = params["user_data_dir"].as_str().unwrap().replace('\\', "/");
         assert!(
-            user_data_dir.ends_with("browser_profiles/dorm"),
-            "持久目录应按方案 id 拼接: {params}"
+            user_data_dir.ends_with("browser_profiles/.shared"),
+            "所有方案共用同一持久目录: {params}"
         );
         assert!(
             !params["portal_url"].as_str().unwrap().is_empty(),
@@ -3655,18 +3782,10 @@ mod tests {
     /// 自由浏览模式（?record=false）：派发 record=false 并记录未录制归属
     #[tokio::test]
     async fn config_session_start_free模式派发并记录归属() {
-        let (app, inner, bridge) =
+        let (app, _inner, bridge) =
             mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![MockReply::Ok(
                 serde_json::json!({"session_id": "sess-2", "recorded": false}),
             )])));
-        inner
-            .lock()
-            .unwrap()
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == "dorm")
-            .unwrap()
-            .persistent_session_enabled = true;
         let resp =
             post_config_session(&app, "/api/profiles/dorm/config-session/start?record=false").await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -3682,19 +3801,22 @@ mod tests {
         assert!(!owner.record, "自由浏览模式归属应带 record=false");
     }
 
-    /// 自由浏览模式门禁：方案未启用持久会话 → 400，且不派发命令
+    /// 互相冲突的录制参数不会派发给 Worker
     #[tokio::test]
-    async fn config_session_start_free模式未启用持久会话400() {
+    async fn config_session_start_相互冲突的录制参数400() {
         let (app, _inner, bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![])));
-        let resp =
-            post_config_session(&app, "/api/profiles/dorm/config-session/start?record=false").await;
+        let resp = post_config_session(
+            &app,
+            "/api/profiles/dorm/config-session/start?record=false&click_only=true",
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let v = body_json(resp).await;
         assert!(
             v["error"]["message"]
                 .as_str()
                 .unwrap()
-                .contains("启用本方案的持久会话"),
+                .contains("仅录点击模式须同时启用录制"),
             "{v}"
         );
         assert!(bridge.sent().is_empty(), "门禁先于派发");
@@ -3702,7 +3824,7 @@ mod tests {
     }
 
     /// 未录制会话（自由浏览模式）拒绝 apply=true（缺省）非 discard 结算：空数组
-    /// 照单落盘会覆盖方案既有录制；改用 discard 仅关闭或 apply=false 不写盘结算
+    /// 照单落盘会覆盖既有全局录制；改用 discard 仅关闭或 apply=false 不写盘结算
     /// 均放行并清空归属
     #[tokio::test]
     async fn config_session_stop_未录制会话拒绝落盘结算() {
@@ -3722,15 +3844,13 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: false,
+            click_only: false,
         });
         // 先录制前既有动作，验证不被空数组覆盖
         inner
             .lock()
             .unwrap()
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == "dorm")
-            .unwrap()
+            .persistent_browser_session
             .recorded_actions = vec![crate::config::schema::RecordedAction {
             action_type: "click".into(),
             selector: "#real-btn".into(),
@@ -3761,15 +3881,15 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(
             v["data"]["persistent_session_enabled"], false,
-            "discard 不写回，回方案当前值"
+            "discard 不写回，回全局当前值"
         );
         // 断言收进块作用域释放锁：clippy 的 await_holding_lock 只认作用域 drop，
         // 不认显式 drop（本测试后续仍有 await 点）
         {
             let guard = inner.lock().unwrap();
-            let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-            assert_eq!(dorm.recorded_actions.len(), 1, "既有录制不得被覆盖");
-            assert_eq!(dorm.recorded_actions[0].selector, "#real-btn");
+            let session = &guard.persistent_browser_session;
+            assert_eq!(session.recorded_actions.len(), 1, "既有录制不得被覆盖");
+            assert_eq!(session.recorded_actions[0].selector, "#real-btn");
         }
         assert!(bridge.owner().is_none(), "discard 结算后归属应清空");
 
@@ -3779,6 +3899,7 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: false,
+            click_only: false,
         });
         let resp =
             post_config_session(&app, "/api/profiles/dorm/config-session/stop?apply=false").await;
@@ -3791,24 +3912,25 @@ mod tests {
         );
         assert_eq!(
             v["data"]["persistent_session_enabled"], false,
-            "apply=false 不写回，回方案当前值"
+            "apply=false 不写回，回全局当前值"
         );
         {
             let guard = inner.lock().unwrap();
-            let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-            assert_eq!(dorm.recorded_actions.len(), 1, "既有录制不得被覆盖");
-            assert_eq!(dorm.recorded_actions[0].selector, "#real-btn");
+            let session = &guard.persistent_browser_session;
+            assert_eq!(session.recorded_actions.len(), 1, "既有录制不得被覆盖");
+            assert_eq!(session.recorded_actions[0].selector, "#real-btn");
         }
         assert!(bridge.owner().is_none(), "apply=false 结算后归属应清空");
     }
 
-    /// stop 非 discard：录制解析后事务写回方案（动作 + 开关），归属随结算清空
+    /// stop 非 discard：只保存一个点击，保留全局开关，归属随结算清空
     #[tokio::test]
-    async fn config_session_stop_落盘写回方案() {
+    async fn config_session_stop_落盘写回全局设置() {
         let (app, inner, bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![
             MockReply::Ok(serde_json::json!({
                 "recorded_actions": [
-                    recorded_click_json(1000),
+                    {"type": "click", "selector": "#login-btn", "strategy": "id", "ts": 1000, "value": "未规范化的值"},
+                    recorded_click_json(3000),
                     {"type": "change", "selector": "#isp", "strategy": "name", "ts": 2000, "value": "电信"}
                 ],
                 "truncated": true,
@@ -3818,13 +3940,14 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         let resp = post_config_session(&app, "/api/profiles/dorm/config-session/stop").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
-        assert_eq!(v["data"]["recorded_count"], 2);
+        assert_eq!(v["data"]["recorded_count"], 1);
         assert_eq!(v["data"]["truncated"], true);
-        assert_eq!(v["data"]["persistent_session_enabled"], true);
+        assert_eq!(v["data"]["persistent_session_enabled"], false);
 
         // 派发参数带会话 id
         let sent = bridge.sent();
@@ -3832,16 +3955,49 @@ mod tests {
         assert_eq!(sent[0].0, "profile_session_stop");
         assert_eq!(sent[0].1["session_id"], "sess-1");
 
-        // 方案写回断言
+        // 全局设置写回断言
         let guard = inner.lock().unwrap();
-        let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-        assert_eq!(dorm.recorded_actions.len(), 2);
-        assert_eq!(dorm.recorded_actions[0].selector, "#login-btn");
-        assert_eq!(dorm.recorded_actions[1].value.as_deref(), Some("电信"));
-        assert!(dorm.persistent_session_enabled);
+        let session = &guard.persistent_browser_session;
+        assert_eq!(session.recorded_actions.len(), 1);
+        assert_eq!(session.recorded_actions[0].selector, "#login-btn");
+        assert!(session.recorded_actions[0].value.is_none());
+        assert!(!session.enabled);
         drop(guard);
         // 归属已随结算清空
         assert!(bridge.owner().is_none(), "stop 结算后归属应清空");
+    }
+
+    /// 空录制关闭浏览器并保留原点击。
+    #[tokio::test]
+    async fn config_session_stop_无点击保留原录制() {
+        let (app, inner, bridge) =
+            mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![MockReply::Ok(
+                serde_json::json!({ "recorded_actions": [] }),
+            )])));
+        inner
+            .lock()
+            .unwrap()
+            .persistent_browser_session
+            .recorded_actions =
+            serde_json::from_value(serde_json::json!([recorded_click_json(1000)])).unwrap();
+        bridge.set_config_session_owner(ConfigSessionOwner {
+            session_id: "sess-1".into(),
+            profile_id: "dorm".into(),
+            record: true,
+            click_only: false,
+        });
+        let response = post_config_session(&app, "/api/profiles/dorm/config-session/stop").await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            inner
+                .lock()
+                .unwrap()
+                .persistent_browser_session
+                .recorded_actions
+                .len(),
+            1
+        );
+        assert!(bridge.owner().is_none());
     }
 
     /// stop discard=true：只关浏览器，录制不落盘、方案不动；响应仍回真实计数、
@@ -3859,6 +4015,7 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         let resp =
             post_config_session(&app, "/api/profiles/dorm/config-session/stop?discard=true").await;
@@ -3868,7 +4025,7 @@ mod tests {
         assert_eq!(v["data"]["truncated"], false);
         assert_eq!(
             v["data"]["persistent_session_enabled"], false,
-            "未写回，回方案当前值"
+            "未写回，回全局当前值"
         );
         assert_eq!(
             v["data"]["recorded_actions"]
@@ -3884,17 +4041,17 @@ mod tests {
         );
 
         let guard = inner.lock().unwrap();
-        let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-        assert!(dorm.recorded_actions.is_empty(), "discard 不得写回录制");
-        assert!(!dorm.persistent_session_enabled, "discard 不得打开开关");
+        let session = &guard.persistent_browser_session;
+        assert!(session.recorded_actions.is_empty(), "discard 不得写回录制");
+        assert!(!session.enabled, "discard 不得打开开关");
         drop(guard);
         assert!(bridge.owner().is_none());
     }
 
-    /// stop apply=false 非 discard：仅结算会话不写方案——方案既有录制与持久
+    /// stop apply=false 非 discard：仅结算会话不写全局设置——全局既有录制与持久
     /// 开关均保持原样（任务录制流程专用：响应带动作数组，前端不必再 GET 方案）
     #[tokio::test]
-    async fn config_session_stop_apply_false不写方案仅回动作数组() {
+    async fn config_session_stop_apply_false不写全局设置仅回动作数组() {
         let (app, inner, bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![
             MockReply::Ok(serde_json::json!({
                 "recorded_actions": [
@@ -3908,15 +4065,13 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
-        // 预置方案既有录制与持久开关（false）：验证既不被覆盖也不被翻转
+        // 预置全局录制与持久开关（false）：验证既不被覆盖也不被翻转
         inner
             .lock()
             .unwrap()
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == "dorm")
-            .unwrap()
+            .persistent_browser_session
             .recorded_actions = vec![crate::config::schema::RecordedAction {
             action_type: "click".into(),
             selector: "#real-btn".into(),
@@ -3934,7 +4089,7 @@ mod tests {
         assert_eq!(v["data"]["truncated"], false);
         assert_eq!(
             v["data"]["persistent_session_enabled"], false,
-            "apply=false 不写回，回方案当前值（开关不被动翻转）"
+            "apply=false 不写回，回全局当前值（开关不被动翻转）"
         );
         let actions = v["data"]["recorded_actions"]
             .as_array()
@@ -3943,12 +4098,16 @@ mod tests {
         assert_eq!(actions[0]["selector"], "#login-btn");
         assert_eq!(actions[1]["value"], "{{USERNAME}}", "值原样透传");
 
-        // 方案断言：既有录制原样保留（尤其不被 Worker 新录制覆盖）、开关不动
+        // 全局设置断言：既有录制原样保留（尤其不被 Worker 新录制覆盖）、开关不动
         let guard = inner.lock().unwrap();
-        let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-        assert_eq!(dorm.recorded_actions.len(), 1, "apply=false 不得写回录制");
-        assert_eq!(dorm.recorded_actions[0].selector, "#real-btn");
-        assert!(!dorm.persistent_session_enabled, "apply=false 不得打开开关");
+        let session = &guard.persistent_browser_session;
+        assert_eq!(
+            session.recorded_actions.len(),
+            1,
+            "apply=false 不得写回录制"
+        );
+        assert_eq!(session.recorded_actions[0].selector, "#real-btn");
+        assert!(!session.enabled, "apply=false 不得打开开关");
         drop(guard);
         assert!(bridge.owner().is_none(), "结算后归属应清空");
     }
@@ -4014,7 +4173,7 @@ mod tests {
     }
 
     /// P1-1b 等值归一（结算路径）：Worker 启发式漏判录下的明文凭据在 stop
-    /// 结算处归一为占位符——响应回显与方案落盘同一次覆盖，两处均无明文
+    /// 任务录制结算处归一为占位符，响应回显不含明文
     #[tokio::test]
     async fn config_session_stop_明文凭据归一为占位符() {
         let (app, inner, bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![
@@ -4038,8 +4197,10 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
-        let resp = post_config_session(&app, "/api/profiles/dorm/config-session/stop").await;
+        let resp =
+            post_config_session(&app, "/api/profiles/dorm/config-session/stop?apply=false").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let v = body_json(resp).await;
         let actions = v["data"]["recorded_actions"].as_array().unwrap();
@@ -4050,24 +4211,14 @@ mod tests {
             "回显：密码 URL 编码形态命中"
         );
 
-        // 落盘同一份归一结果：方案存储不留明文
-        {
-            let guard = inner.lock().unwrap();
-            let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-            assert_eq!(dorm.recorded_actions.len(), 3);
-            assert_eq!(
-                dorm.recorded_actions[0].value.as_deref(),
-                Some("{{USERNAME}}")
-            );
-            assert_eq!(
-                dorm.recorded_actions[1].value.as_deref(),
-                Some("{{PASSWORD}}")
-            );
-            assert_eq!(
-                dorm.recorded_actions[2].value.as_deref(),
-                Some("{{PASSWORD}}")
-            );
-        }
+        assert!(
+            inner
+                .lock()
+                .unwrap()
+                .persistent_browser_session
+                .recorded_actions
+                .is_empty()
+        );
         assert!(bridge.owner().is_none(), "结算后归属应清空");
     }
 
@@ -4152,6 +4303,7 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         let resp = post_config_session(&app, "/api/profiles/default/config-session/stop").await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -4178,6 +4330,7 @@ mod tests {
             session_id: "sess-1".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         let resp = post_config_session(&app, "/api/profiles/dorm/config-session/stop").await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -4186,84 +4339,122 @@ mod tests {
         assert!(bridge.owner().is_none(), "结构化失败后归属应自愈清空");
     }
 
-    /// A47 对齐守护：PUT 带未知 `recorded_actions` 字段不得覆盖方案录制
-    /// （serde 静默忽略未知字段），显式 `persistent_session_enabled` 正常生效
+    /// 全局会话开关独立于方案。开关变更应保留录制，切换方案后仍读同一份数据。
     #[tokio::test]
-    async fn put_未知recorded_actions字段不覆盖录制() {
-        let (app, inner, _bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![])));
-        {
-            let mut guard = inner.lock().unwrap();
-            let dorm = guard.profiles.iter_mut().find(|p| p.id == "dorm").unwrap();
-            dorm.recorded_actions = vec![crate::config::schema::RecordedAction {
-                action_type: "click".into(),
-                selector: "#real-btn".into(),
-                strategy: "id".into(),
-                ts: 42,
-                value: None,
-                frame: None,
-            }];
-            dorm.persistent_session_enabled = true;
-        }
+    async fn persistent_browser_session_toggle_keeps_global_recording() {
+        let (app, inner) = mock_app();
+        inner
+            .lock()
+            .unwrap()
+            .persistent_browser_session
+            .recorded_actions = vec![crate::config::schema::RecordedAction {
+            action_type: "click".into(),
+            selector: "#login".into(),
+            strategy: "id".into(),
+            ts: 10,
+            value: None,
+            frame: None,
+        }];
+        let path = "/api/browser/persistent-session";
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("PUT")
-                    .uri("/api/profiles/dorm")
+                    .uri(path)
                     .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "name": "改名",
-                            "recorded_actions": [{"type": "click", "selector": "#bogus"}],
-                            "persistent_session_enabled": false
-                        })
-                        .to_string(),
-                    ))
+                    .body(Body::from(r#"{"enabled":true}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let guard = inner.lock().unwrap();
-        let dorm = guard.profiles.iter().find(|p| p.id == "dorm").unwrap();
-        assert_eq!(dorm.name, "改名");
-        assert_eq!(dorm.recorded_actions.len(), 1, "录制必须原样保留");
-        assert_eq!(dorm.recorded_actions[0].selector, "#real-btn");
-        assert!(
-            !dorm.persistent_session_enabled,
-            "显式 persistent_session_enabled 字段应生效"
+        assert_eq!(
+            body_json(resp).await["data"],
+            serde_json::json!({
+                "enabled": true, "recorded_count": 1, "active_session": null
+            })
+        );
+
+        inner.lock().unwrap().active = "dorm".into();
+        let resp = app
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(resp).await["data"],
+            serde_json::json!({
+                "enabled": true, "recorded_count": 1, "active_session": null
+            })
+        );
+        assert_eq!(
+            inner
+                .lock()
+                .unwrap()
+                .persistent_browser_session
+                .recorded_actions[0]
+                .selector,
+            "#login",
         );
     }
 
-    /// 创建通道接受 persistent_session_enabled（缺省 false 不受影响）
+    /// 浏览器设置恢复手动浏览与单击录制，完整录制仍由任务页处理。
     #[tokio::test]
-    async fn create_profile_接受持久会话开关() {
-        let (app, inner, _bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(vec![])));
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/profiles/persist-on")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "name": "持久方案",
-                            "username": "u",
-                            "password": "p",
-                            "persistent_session_enabled": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let guard = inner.lock().unwrap();
-        let created = guard
-            .profiles
-            .iter()
-            .find(|p| p.id == "persist-on")
-            .expect("应已创建");
-        assert!(created.persistent_session_enabled);
+    async fn persistent_browser_session_recovers_settings_session_only() {
+        let (app, _inner, bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(Vec::new())));
+        for (record, click_only, mode) in [
+            (false, false, Some("browse")),
+            (true, true, Some("click")),
+            (true, false, None),
+        ] {
+            bridge.set_config_session_owner(ConfigSessionOwner {
+                session_id: "sess-1".into(),
+                profile_id: "dorm".into(),
+                record,
+                click_only,
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/browser/persistent-session")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let expected = mode.map(|mode| {
+                serde_json::json!({
+                    "profile_id": "dorm", "session_id": "sess-1", "mode": mode,
+                })
+            });
+            assert_eq!(
+                body_json(resp).await["data"]["active_session"],
+                expected.unwrap_or(Value::Null)
+            );
+        }
+    }
+
+    /// 同一方案换了会话后，旧页面的结算请求不能停止新的浏览器。
+    #[tokio::test]
+    async fn config_session_stop_rejects_previous_session_id() {
+        let (app, _inner, bridge) = mock_app_with_bridge(Arc::new(MockBridgeApi::new(Vec::new())));
+        let owner = ConfigSessionOwner {
+            session_id: "fresh-session".into(),
+            profile_id: "dorm".into(),
+            record: true,
+            click_only: true,
+        };
+        bridge.set_config_session_owner(owner.clone());
+        let resp = post_config_session(
+            &app,
+            "/api/profiles/dorm/config-session/stop?session_id=old-session",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(bridge.sent().is_empty());
+        assert_eq!(bridge.owner(), Some(owner));
     }
 }

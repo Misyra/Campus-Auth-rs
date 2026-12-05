@@ -10,6 +10,7 @@
 .dashboard-page {
   gap: 0;
   min-height: 100%;
+  container: dashboard / inline-size;
 }
 
 .stats-grid {
@@ -93,14 +94,13 @@
   flex: none;
 }
 
-/* 诊断 + 实时日志双栏行：等宽并排、grid 默认 stretch 等高——右列日志卡固定高度
+/* 诊断和实时日志按 1:2 分配宽度，给日志正文更多空间。右列日志卡固定高度
    主导行高（--dash-split-h），左列诊断卡上限钉在同一变量上（内容超出转卡内滚动，
-   行高不被撑破），两卡上下缘零偏差；间距交给网格 gap，≤1100px 折回单列恢复自然
-   高度（见文件尾媒体查询） */
+   行高不被撑破），两卡上下缘对齐。正文较窄时按容器宽度折回单列。 */
 .dashboard-split {
   --dash-split-h: 420px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
   gap: var(--space-md);
   margin-bottom: var(--space-md);
 }
@@ -112,6 +112,11 @@
   flex-direction: column;
   min-height: 0;
   max-height: var(--dash-split-h);
+}
+
+/* 双栏临界宽度或字号放大时，诊断按钮可以换行。 */
+.dashboard-split > .diag-card > .card-footer {
+  flex-wrap: wrap;
 }
 
 /* 诊断卡 body：flex column 吃满卡内剩余高度（头部/贴底 footer 之外的区间全部归
@@ -145,7 +150,9 @@
 .log-card {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  container: dashboard-logs / inline-size;
 }
 
 .dashboard-split > .log-card {
@@ -159,6 +166,15 @@
   padding: 0;
   position: relative;
   min-height: 0;
+}
+
+.log-load-error {
+  flex: none;
+  margin: var(--space-xs) var(--space-sm);
+}
+
+.history-card .list-load-error {
+  margin-bottom: var(--space-sm);
 }
 
 .log-viewer {
@@ -194,8 +210,8 @@
 
 .log-entry {
   display: grid;
-  /* 时间列需容纳 "YYYY-MM-DD HH:mm:ss"（12px 等宽约 130px） */
-  grid-template-columns: 134px 44px auto 1fr;
+  grid-template-columns: max-content 52px 76px minmax(0, 1fr);
+  grid-template-areas: "time level source message";
   gap: var(--space-sm);
   align-items: baseline;
   padding: 5px 12px;
@@ -219,6 +235,7 @@
 .log-entry.log-debug, .log-entry.log-trace { border-left-color: rgba(var(--slate-rgb), 0.35); }
 
 .log-time {
+  grid-area: time;
   color: var(--text-muted);
   font-size: var(--text-sm);
   white-space: nowrap;
@@ -226,8 +243,23 @@
   text-overflow: ellipsis;
 }
 
+.log-entry .log-level-badge {
+  grid-area: level;
+}
+
+.log-entry .log-source-badge {
+  grid-area: source;
+  display: block;
+  min-width: 0;
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .log-message {
-  word-break: break-all;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   color: var(--text-secondary);
 }
@@ -238,6 +270,7 @@
 
 /* 消息 + 截图容器 */
 .log-content {
+  grid-area: message;
   display: flex;
   flex-direction: column;
   gap: var(--space-xs);
@@ -252,7 +285,7 @@
 
 .log-screenshot-preview {
   width: 240px;
-  max-width: 50vw;
+  max-width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
   object-position: top center;
@@ -261,6 +294,19 @@
   background: var(--bg-primary);
   cursor: zoom-in;
   transition: transform var(--dur-base) var(--ease-out), box-shadow var(--dur-base) var(--ease-out);
+}
+
+@container dashboard-logs (max-width: 560px) {
+  .log-entry {
+    grid-template-columns: max-content 52px minmax(0, 1fr);
+    grid-template-areas: "time level source" "message message message";
+    row-gap: var(--space-xs);
+  }
+}
+
+@container dashboard-logs (max-width: 440px) {
+  .log-entries { padding: 8px; }
+  .log-entry { padding-inline: 8px; }
 }
 
 .log-screenshot-preview:hover {
@@ -578,10 +624,10 @@
   opacity: 1;
 }
 
-@media (max-width: 1100px) {
+@container dashboard (max-width: 820px) {
   .dashboard-split { grid-template-columns: 1fr; }
-  /* 单列恢复自然高度：诊断卡解除行高上限与 stretch，只留空态下限（不至于塌成一条） */
-  .dashboard-split > .diag-card { max-height: none; min-height: 300px; }
+  /* 单列按实际内容展开诊断卡，等待诊断时把空间留给日志。 */
+  .dashboard-split > .diag-card { max-height: none; }
   .dashboard-page .history-card,
   .dashboard-page .log-card { min-height: 300px; }
   .dashboard-page .log-card { min-height: 420px; }
@@ -602,6 +648,8 @@
     gap: 8px;
   }
   .dashboard-page > .network-status-hero .network-status-symbol { display: none; }
+  .hero-actions { flex: 1 0 100%; }
+  .hero-actions > .btn { flex: 1 1 auto; }
   .network-status-banner.env-banner { gap: 6px 8px; padding: 8px 12px; }
   .network-status-banner.env-banner .status-text { flex: 1 1 calc(100% - 18px); }
   .env-message-full,

@@ -100,11 +100,10 @@ fn decide_browser_override(
     first_available.map(str::to_string)
 }
 
-/// 持久会话登录分支判定（纯函数）：浏览器渠道 + 方案开关开启 + 真实登录来源。
+/// 持久会话登录分支判定（纯函数）：浏览器渠道 + 全局开关开启 + 真实登录来源。
 ///
 /// `LoginSource::Browser`（定时浏览器任务 / 任务页立即执行）是任务执行而非
-/// 登录，不适用持久自动登录（显式 task_id 只随该来源传入）；开关关闭或缺省
-/// 字段的旧方案恒为 false，走原浏览器任务路径（非持久零变化）。
+/// 登录，始终执行该任务自身的步骤。开关关闭时沿用常规浏览器登录。
 fn decide_persistent_login(source: LoginSource, channel: LoginChannel, enabled: bool) -> bool {
     channel == LoginChannel::Browser && enabled && !matches!(source, LoginSource::Browser)
 }
@@ -325,7 +324,7 @@ struct PreparedSubmission {
     /// 浏览器渠道预检产生的渠道覆盖（`None` 表示沿用配置渠道）
     browser_override: Option<String>,
     /// 持久会话自动登录载荷（`profile_auto_login` params，仅浏览器渠道 +
-    /// `persistent_session_enabled` 且非任务来源时有值）
+    /// 启用全局持久会话且非任务来源时有值）
     persistent_login: Option<serde_json::Value>,
 }
 
@@ -709,39 +708,13 @@ impl LoginOrchestrator {
                 .await);
         }
 
-        // 1-2. 持久会话登录规格（T3-3b）：ProfileSnapshot 不携带持久会话字段，
-        // 按方案 ID 读 ProfileData 权威源；开关关闭或字段缺省恒走原浏览器任务
-        // 路径（非持久零变化）。读取失败降级为非持久路径并告警——快照刚解析
-        // 成功，此处失败仅为罕见竞态，不应拦死登录。
-        // 分支判定收敛在 decide_persistent_login（纯函数，单测钉住）。
-        let persistent_login = if effective_channel == LoginChannel::Browser
-            && !matches!(source, LoginSource::Browser)
-        {
-            // 读盘+解密走异步变体（spawn_blocking），避免在 async 提交段阻塞
-            // tokio worker；失败降级语义与原同步路径一致
-            match self.config.load_profile_async(&profile.id).await {
-                Ok(pd)
-                    if decide_persistent_login(
-                        source,
-                        effective_channel,
-                        pd.persistent_session_enabled,
-                    ) =>
-                {
-                    Some(self.build_persistent_login_params(&rt, profile, &pd))
-                }
-                Ok(_) => None,
-                Err(e) => {
-                    warn!(
-                        profile = %profile.id,
-                        error = %e,
-                        "读取方案持久会话配置失败，本次按非持久模式登录"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        // 持久会话由全局浏览器设置控制，显式执行的浏览器任务仍执行自身步骤。
+        let persistent_login = decide_persistent_login(
+            source,
+            effective_channel,
+            rt.persistent_browser_session.enabled,
+        )
+        .then(|| self.build_persistent_login_params(&rt, profile));
 
         // 1. 配置完整性校验（缺项文案面向用户直写中文，不暴露内部字段名）
         if let Some(handle) = self
@@ -812,34 +785,22 @@ impl LoginOrchestrator {
 
     /// 装配持久会话自动登录的 Worker 载荷（`profile_auto_login` params）。
     ///
-    /// - `user_data_dir`：[`crate::utils::paths::browser_profile_dir`] 拼接，
+    /// - `user_data_dir`：[`crate::utils::paths::shared_browser_profile_dir`] 拼接，
     ///   派发前 ensure `create_dir_all`（持久目录按需创建口径，A22 接缝 1；
     ///   失败仅告警——Worker 启动持久上下文时还有兜底，失败归为 unknown_error
     ///   终态，编排层不额外终态）。
     /// - `portal_url`：方案浏览器导航有效地址（[`ProfileSnapshot::effective_browser_login_url`]，
     ///   与配置会话/诊断的门户地址口径一致；auth_url 留空时落触发地址，恒非空）。
-    /// - `recorded_actions`：方案录制动作原样透传（词表含 `click`/`change`/
-    ///   `fill`/`navigate`，`fill` 的值可为 `{{USERNAME}}`/`{{PASSWORD}}` 占位符，
-    ///   由下发的凭据键解析；空数组 = 只打开门户页等门户 JS 回填，门户可能
-    ///   记忆了会话直接放行）。
-    /// - `browser_settings`：整体下发 [`RuntimeConfig::browser`]，步骤预算
-    ///   `timeout` 抬到 ≥45s（回填沉降 ~6.5s + 逐动作回放对默认 30s 偏紧）。
-    /// - `username` / `password` / `isp` / `auth_url`：凭据四键，取值口径与
-    ///   [`crate::tasks::TaskExecutor::execute_browser`] 的 params 同名键一致
-    ///   （password 取快照解密后的明文，非方案文件里的 `ENC:` 密文）。
-    ///
-    /// 凭据随载荷下发：录制动作可含 `fill`（值为占位符），回放时需要凭据解析
-    /// 才能回填输入框。与浏览器任务执行同一信任边界（同样经 NDJSON IPC 下发
-    /// 给本机 Worker，不是新增暴露面）；门户「记住密码」的账号回填仍有效，
-    /// 凭据解析出的 `fill` 值会覆盖回填。
+    /// - recorded_actions：可选的全局登录点击。账号密码由持久浏览器保存，
+    ///   空数组时仅打开门户，等待浏览器复用登录状态。
+    /// - browser_settings：全局浏览器设置，步骤预算至少 45 秒。
     fn build_persistent_login_params(
         &self,
         rt: &RuntimeConfig,
         profile: &ProfileSnapshot,
-        data: &crate::config::ProfileData,
     ) -> serde_json::Value {
         let user_data_dir =
-            crate::utils::paths::browser_profile_dir(&self.config.base_path(), &profile.id);
+            crate::utils::paths::shared_browser_profile_dir(&self.config.base_path());
         if let Err(e) = std::fs::create_dir_all(&user_data_dir) {
             warn!(
                 dir = %user_data_dir.display(),
@@ -850,21 +811,28 @@ impl LoginOrchestrator {
         // 步骤预算 ≥45s：门户 JS 回填沉降与逐动作回放共用该预算
         let mut browser = rt.browser.clone();
         browser.timeout = browser.timeout.max(45);
+        let recorded_actions: Vec<_> = rt
+            .persistent_browser_session
+            .recorded_actions
+            .iter()
+            .filter(|action| action.action_type == "click" && !action.selector.is_empty())
+            .take(1)
+            .cloned()
+            .map(|mut action| {
+                action.value = None;
+                action
+            })
+            .collect();
         let params = serde_json::json!({
             "user_data_dir": user_data_dir,
             "portal_url": profile.effective_browser_login_url(),
-            "recorded_actions": data.recorded_actions,
+            "recorded_actions": recorded_actions,
+            "optional_click": true,
             "browser_settings": browser,
-            // 凭据四键与 execute_browser 的 params 同名键同口径（快照解密后的
-            // 明文），供 Worker 回放 fill 占位符时解析；NDJSON IPC 通道不落日志
-            "username": profile.username,
-            "password": profile.password.to_string(),
-            "isp": profile.isp,
-            "auth_url": profile.auth_url,
         });
         info!(
             profile = %profile.id,
-            actions = data.recorded_actions.len(),
+            actions = recorded_actions.len(),
             "持久会话自动登录已装配（profile_auto_login）"
         );
         params
@@ -1085,9 +1053,9 @@ impl LoginOrchestrator {
                 Ok(session::LoginAttemptPlan::Script(Box::new(plan.clone())))
             }
             (LoginChannel::Browser, _, _) => {
-                // 持久会话模式（T3-3b）：真实登录来源 + 方案开关开启 → 派发
+                // 持久会话模式（T3-3b）：真实登录来源 + 全局开关开启 → 派发
                 // profile_auto_login（载荷已在 prepare 段装配）；`LoginSource::Browser`
-                // （定时浏览器任务）与开关关闭的方案走原浏览器任务路径（非持久零变化）
+                // （定时浏览器任务）或全局开关关闭时走原浏览器任务路径。
                 if let Some(params) = &prepared.persistent_login {
                     Ok(session::LoginAttemptPlan::BrowserPersistent(params.clone()))
                 } else {
@@ -1275,11 +1243,13 @@ impl LoginOrchestrator {
         persistent_login: bool,
     ) -> Option<LoginHandle> {
         let mut missing = Vec::new();
-        if profile.username.is_empty() {
-            missing.push("账号为空，请在设置页填写账号");
-        }
-        if profile.password.as_str().is_empty() {
-            missing.push("密码为空，请在设置页填写密码");
+        if !persistent_login {
+            if profile.username.is_empty() {
+                missing.push("账号为空，请在设置页填写账号");
+            }
+            if profile.password.as_str().is_empty() {
+                missing.push("密码为空，请在设置页填写密码");
+            }
         }
         // 直连 / 脚本渠道都要求已绑定任务：登录参数（直连的请求形状、脚本的正文）
         // 全在任务里，未绑定必然失败；两者都没有内置兜底任务，所以这里必须拦。浏览器
@@ -2146,7 +2116,7 @@ mod tests {
     async fn test_build_persistent_login_params_payload() {
         let dir = tempfile::TempDir::new().unwrap();
         let orch = make_orchestrator_at(dir.path()).await;
-        let rt = orch.config.runtime().load_full();
+        let mut rt = (*orch.config.runtime().load_full()).clone();
         let mut profile = rt.profile.clone();
         profile.id = "pdrop".to_string();
         profile.auth_url = "http://portal.example/auth".to_string();
@@ -2155,8 +2125,8 @@ mod tests {
         profile.password = zeroize::Zeroizing::new("portal-pass".to_string());
         profile.isp = "cmcc".to_string();
 
-        let data = crate::config::ProfileData {
-            persistent_session_enabled: true,
+        rt.persistent_browser_session = crate::config::schema::PersistentBrowserSession {
+            enabled: true,
             recorded_actions: vec![crate::config::schema::RecordedAction {
                 action_type: "click".to_string(),
                 selector: "text=登录".to_string(),
@@ -2165,16 +2135,18 @@ mod tests {
                 value: None,
                 frame: None,
             }],
-            ..crate::config::ProfileData::default()
         };
 
-        let params = orch.build_persistent_login_params(&rt, &profile, &data);
+        let params = orch.build_persistent_login_params(&rt, &profile);
+        let another = orch.build_persistent_login_params(&rt, &rt.profile);
+        assert_eq!(params["user_data_dir"], another["user_data_dir"]);
+        assert_eq!(params["recorded_actions"], another["recorded_actions"]);
 
-        let expect_dir = crate::utils::paths::browser_profile_dir(dir.path(), "pdrop");
+        let expect_dir = crate::utils::paths::shared_browser_profile_dir(dir.path());
         assert_eq!(
             params["user_data_dir"].as_str().unwrap(),
             expect_dir.to_string_lossy(),
-            "user_data_dir 必须经 browser_profile_dir 按方案 id 拼接"
+            "所有方案必须打开同一个全局持久目录"
         );
         assert!(
             expect_dir.is_dir(),
@@ -2185,18 +2157,8 @@ mod tests {
             "http://portal.example/auth",
             "portal_url 取方案认证地址口径"
         );
-        // 凭据四键：与 execute_browser 的 params 同名键同口径（快照解密后的
-        // 明文，非方案文件里的 ENC: 密文），供 fill 占位符回放解析
-        assert_eq!(params["username"], "stu0001", "username 必须取快照明文");
-        assert_eq!(
-            params["password"], "portal-pass",
-            "password 必须取快照解密后的明文"
-        );
-        assert_eq!(params["isp"], "cmcc", "isp 必须取快照");
-        assert_eq!(
-            params["auth_url"], "http://portal.example/auth",
-            "auth_url 必须取快照"
-        );
+        assert!(params.get("username").is_none());
+        assert!(params.get("password").is_none());
         assert_eq!(
             params["recorded_actions"],
             serde_json::json!([
@@ -2211,10 +2173,24 @@ mod tests {
         );
     }
 
+    /// 浏览器保存了凭据时，持久登录不要求方案重新填写账号与密码。
+    #[tokio::test]
+    async fn test_persistent_login_accepts_profile_without_credentials() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let orch = make_orchestrator_at(dir.path()).await;
+        let profile = orch.config.runtime().load().profile.clone();
+        assert!(profile.username.is_empty() && profile.password.is_empty());
+        assert!(
+            orch.validate_profile(LoginSource::Manual, &profile, &None, false, false, true)
+                .await
+                .is_none()
+        );
+    }
+
     /// 持久自动登录载荷样例（装配形状与 Worker 契约对齐，含凭据四键）
     fn persistent_payload() -> serde_json::Value {
         serde_json::json!({
-            "user_data_dir": "/tmp/browser_profiles/default",
+            "user_data_dir": "/tmp/browser_profiles/.shared",
             "portal_url": "http://portal.example/auth",
             "recorded_actions": [],
             "browser_settings": { "timeout": 45 },

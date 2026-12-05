@@ -38,10 +38,12 @@
 //! 而为的旁路，丢几条旧通知远比停止订阅严重。
 
 pub mod filter;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod sender;
 pub mod template;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::{broadcast, watch};
@@ -68,19 +70,17 @@ impl NotificationConfigSource for Arc<dyn ConfigApi> {
 
 /// 启动推送通知服务（订阅 [`crate::events::EventBus`]，按配置过滤并发送）
 ///
-/// `base_path` 为预留参数：当前推送无落盘需求，保留它与事件落盘
-/// （`spawn_event_sink`）同参形态，便于接线批次对齐传参；后续若需要投递
-/// 审计或本地缓存，直接在该目录下派生子目录即可。
+/// `base_path` 用于按需部署便携版的 macOS 通知助手。
 pub fn spawn_notification_service(
     bus: Arc<crate::events::EventBus>,
     config_source: Arc<dyn NotificationConfigSource>,
-    _base_path: PathBuf,
+    base_path: PathBuf,
 ) -> ServiceHandle {
     // 订阅先于 spawn：句柄返回前的 publish 也必须投递到（与事件落盘同口径）
     let rx = bus.subscribe();
     let (stop_tx, stop_rx) = watch::channel(false);
     let join_handle = tokio::spawn(async move {
-        run_notification_loop(rx, config_source, stop_rx).await;
+        run_notification_loop(rx, config_source, stop_rx, base_path).await;
     });
     ServiceHandle {
         stop_tx,
@@ -98,6 +98,7 @@ async fn run_notification_loop(
     mut rx: broadcast::Receiver<EventEnvelope>,
     config_source: Arc<dyn NotificationConfigSource>,
     mut stop_rx: watch::Receiver<bool>,
+    base_path: PathBuf,
 ) {
     // stop_tx 是否仍存活（句柄未经 stop 被 drop 后停用该信号源，与事件落盘同口径）
     let mut watch_alive = true;
@@ -118,7 +119,7 @@ async fn run_notification_loop(
                 }
             }
             recv = rx.recv() => match recv {
-                Ok(envelope) => dispatch_event_detached(envelope, config_source.clone()),
+                Ok(envelope) => dispatch_event_detached(envelope, config_source.clone(), base_path.clone()),
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     // Lagged 处理口径（见 bus 模块 doc）：warn 留痕继续收
                     tracing::warn!("推送通知落后 {n} 条，最旧事件已丢弃（继续收后续）");
@@ -133,7 +134,7 @@ async fn run_notification_loop(
     // 「停机排空」：只有经 ServiceHandle 显式 stop 才会执行——这是优雅关闭
     // 流程对通知句柄显式 stop_with_timeout 的直接动机（P3-10，语义见模块 doc）
     while let Ok(envelope) = rx.try_recv() {
-        dispatch_event_detached(envelope, config_source.clone());
+        dispatch_event_detached(envelope, config_source.clone(), base_path.clone());
     }
 }
 
@@ -141,17 +142,22 @@ async fn run_notification_loop(
 fn dispatch_event_detached(
     envelope: EventEnvelope,
     config_source: Arc<dyn NotificationConfigSource>,
+    base_path: PathBuf,
 ) {
     tokio::spawn(async move {
         let settings = config_source.load_notification_settings().await;
-        dispatch_event(&envelope, &settings).await;
+        dispatch_event(&envelope, &settings, &base_path).await;
     });
 }
 
 /// 单事件投递：开关 → 事件类型集合 → 免打扰时段 → 逐通道发送
 ///
 /// 通道间串行（避免风暴式并发）；任何通道失败只 warn，不影响其他通道。
-pub(crate) async fn dispatch_event(envelope: &EventEnvelope, settings: &NotificationSettings) {
+pub(crate) async fn dispatch_event(
+    envelope: &EventEnvelope,
+    settings: &NotificationSettings,
+    base_path: &Path,
+) {
     if !settings.enabled {
         return;
     }
@@ -169,7 +175,9 @@ pub(crate) async fn dispatch_event(envelope: &EventEnvelope, settings: &Notifica
     let message = template::summarize(envelope);
     let policy = sender::RetryPolicy::from_settings(settings);
     for channel in settings.channels.iter().filter(|c| c.enabled()) {
-        match sender::send_with_retry(channel, &message, &policy, &sender::RealClock).await {
+        match sender::send_with_retry(channel, &message, &policy, &sender::RealClock, base_path)
+            .await
+        {
             Ok(()) => {
                 tracing::info!(
                     channel = channel.display_name(),
@@ -395,7 +403,7 @@ mod tests {
             s.quiet_end_minute = end.minute() as u8;
         });
         let envelope = crate::events::EventEnvelope::new(login_failed_event());
-        dispatch_event(&envelope, &settings).await;
+        dispatch_event(&envelope, &settings, Path::new(".")).await;
         assert_eq!(captured.lock().unwrap().len(), 0, "免打扰时段内不发送");
     }
 

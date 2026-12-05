@@ -8,7 +8,7 @@
  * useTasks / useScripts / useHttpTasks 直接消费本模块维护的过滤视图。
  *
  * 注意：视图不能是纯 computed——拖拽排序需要原地 splice 重排本地列表
- * （顺序由 persistOrder 持久化到后端，下次拉取时以服务端顺序重建），
+ * （顺序由 saveTaskOrder 持久化到后端，下次拉取时以服务端顺序重建），
  * 因此这里持有三个物化的响应式数组，在每次拉取后统一填充。
  */
 
@@ -16,6 +16,7 @@ import { ref } from "vue";
 import type { TaskItem, Script } from "../api/types";
 import { tasksApi } from "../api";
 import { frontendLogger } from "../utils/logger";
+import { orderPayload } from "../utils/drag";
 import { createFetchGuard, createFirstFailNotifier } from "../utils/guards";
 import { useToast } from "./useToast";
 
@@ -45,6 +46,7 @@ const loaded = ref(false);
  * 配合 `loaded` 消费（loading && !loaded 才算首拉中），刷新在途时列表照常展示旧数据。
  */
 const loading = ref(false);
+const loadFailed = ref(false);
 const fetchGuard = createFetchGuard(5000);
 const firstFail = createFirstFailNotifier();
 const { toastOnly } = useToast();
@@ -68,28 +70,25 @@ async function fetchDirectory(force = false): Promise<void> {
     const data = await tasksApi.list();
     // 已有更新的拉取接管：这份是过期快照，丢弃（写进去会让列表倒退）
     if (mine !== fetchEpoch) return;
-    if (Array.isArray(data)) {
-      const browser = data.filter((t) => {
-        const tt = normalizeTaskType(t);
-        // 类型缺失视为浏览器任务（与后端 TaskKind 默认行为一致）
-        return tt === "" || tt === "browser";
-      });
-      const script = data.filter((t) => {
-        const tt = normalizeTaskType(t);
-        // Shell 类型已移除：历史 shell 数据由后端拒绝加载，不会到达此处
-        return tt === "script";
-      });
-      const httpTaskList = data.filter((t) => normalizeTaskType(t) === "http");
-      browserTasks.value.splice(0, browserTasks.value.length, ...browser);
-      scripts.value.splice(0, scripts.value.length, ...script);
-      httpTasks.value.splice(0, httpTasks.value.length, ...httpTaskList);
-      loaded.value = true;
-    }
+    if (!Array.isArray(data)) throw new Error("任务列表响应格式错误");
+    const browser = data.filter((t) => {
+      const tt = normalizeTaskType(t);
+      // 类型缺失视为浏览器任务（与后端 TaskKind 默认行为一致）
+      return tt === "" || tt === "browser";
+    });
+    const script = data.filter((t) => normalizeTaskType(t) === "script");
+    const httpTaskList = data.filter((t) => normalizeTaskType(t) === "http");
+    browserTasks.value.splice(0, browserTasks.value.length, ...browser);
+    scripts.value.splice(0, scripts.value.length, ...script);
+    httpTasks.value.splice(0, httpTasks.value.length, ...httpTaskList);
+    loaded.value = true;
+    loadFailed.value = false;
     fetchGuard.markSuccess();
     firstFail.trackRecovery();
   } catch (error) {
     // 过期那一发失败不必出声：接管它的那次拉取会给出自己的结论（否则会连弹两次）
     if (mine !== fetchEpoch) return;
+    loadFailed.value = true;
     frontendLogger.error("tasks", "获取任务/脚本列表失败", error);
     // F3：首次失败 toast 通知，后续失败保持静默（log-only）
     if (firstFail.trackFailure()) {
@@ -99,6 +98,20 @@ async function fetchDirectory(force = false): Promise<void> {
     // 过期拉取（已被新的一发接管）不动标志，由最新一发负责复位
     if (mine === fetchEpoch) loading.value = false;
   }
+}
+
+let pendingOrder: Promise<unknown> = Promise.resolve();
+
+/** 串行保存目录中的排序，跨面板操作也会使用其他类别的最新顺序。 */
+function saveTaskOrder(kind: "all" | "scripts" | "http", ids: string[]): Promise<unknown> {
+  const write = pendingOrder.then(async () => {
+    const order = orderPayload(browserTasks.value, scripts.value, httpTasks.value);
+    order[kind] = ids;
+    await tasksApi.order(order);
+    await fetchDirectory(true);
+  });
+  pendingOrder = write.catch(() => {});
+  return write;
 }
 
 /**
@@ -118,5 +131,5 @@ export function allTaskIds(): Set<string> {
 }
 
 export function useTaskDirectory() {
-  return { browserTasks, scripts, httpTasks, loaded, loading, fetchDirectory, allTaskIds };
+  return { browserTasks, scripts, httpTasks, loaded, loading, loadFailed, fetchDirectory, allTaskIds, saveTaskOrder };
 }

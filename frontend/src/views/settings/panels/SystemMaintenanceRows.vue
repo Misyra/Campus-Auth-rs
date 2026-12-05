@@ -5,7 +5,6 @@ import CustomSelect from "@/components/common/CustomSelect.vue";
 import { computed, ref } from "vue";
 import { useConfig } from "@/composables/useConfig";
 import { useConfirm } from "@/composables/useConfirm";
-import { configApi } from "@/api";
 
 const config = useConfig();
 const { confirm } = useConfirm();
@@ -38,13 +37,12 @@ async function reloadConfig() {
   reloading.value = true;
   reloadMsg.value = "";
   try {
-    await configApi.reload();
-    await config.fetchConfig();
-    if (config.configLoadFailed.value) {
+    const result = await config.fetchConfig({ reload: true });
+    if (result === "failed") {
       reloadMsg.value = "后端已重新加载，但表单刷新失败，请重试";
       return;
     }
-    reloadMsg.value = "配置已重新加载";
+    reloadMsg.value = result === "applied" ? "配置已重新加载" : "磁盘配置已加载，已保留当前草稿";
   } catch (e: unknown) {
     reloadMsg.value = "重新加载失败：" + ((e as Error).message || "未知错误");
   } finally { reloading.value = false; }

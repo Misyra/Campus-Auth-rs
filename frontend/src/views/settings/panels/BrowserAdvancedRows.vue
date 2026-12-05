@@ -43,7 +43,7 @@ async function togglePureMode() { await config.togglePureMode(); }
     >
       <template #label>纯净模式（推荐）</template>
       <label class="toggle setting-row-switch">
-        <input type="checkbox" :checked="pureMode" @click.prevent="togglePureMode()" />
+        <input id="settings-browser-pure-mode" type="checkbox" :checked="pureMode" @click.prevent="togglePureMode()" />
         <span class="toggle-slider"></span>
         <span class="sr-only">纯净模式（推荐）</span>
       </label>

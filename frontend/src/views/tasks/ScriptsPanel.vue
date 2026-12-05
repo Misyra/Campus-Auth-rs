@@ -16,17 +16,18 @@ import AppDropdownMenu from "@/components/common/AppDropdownMenu.vue";
 import AppDropdownMenuItem from "@/components/common/AppDropdownMenuItem.vue";
 import IconApp from "@/components/common/IconApp.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import ListLoadError from "@/components/common/ListLoadError.vue";
+import TaskOrderCell from "./TaskOrderCell.vue";
+import TaskListSearch from "./TaskListSearch.vue";
 import CommunityTasksEntry from "@/components/common/CommunityTasksEntry.vue";
 import CustomSelect from "@/components/common/CustomSelect.vue";
 import type { SelectOption } from "@/components/common/CustomSelect.vue";
 import { computed, onMounted, ref, watch } from "vue";
 import { useScripts } from "@/composables/useScripts";
-import { useTasks } from "@/composables/useTasks";
-import { useHttpTasks } from "@/composables/useHttpTasks";
 import { useTaskEditorQuery } from "@/composables/useTaskEditorQuery";
 import { useTaskDirectory } from "@/composables/useTaskDirectory";
 import { useDragSort } from "@/utils/drag";
-import { autosaveLabel } from "@/utils/autosave";
+import TaskSaveStatus from "./TaskSaveStatus.vue";
 import { formatMtime } from "@/utils/formatters";
 
 const {
@@ -38,7 +39,8 @@ const {
   runningIds,
   exportingIds,
   lastRunResult,
-  autosaveState,
+  autosaveDisplayState,
+  retrySave,
   draftGapsNow,
   commitScriptId,
   getBinaryName,
@@ -47,6 +49,7 @@ const {
   showScriptEditor,
   createScriptDraft,
   closeScriptEditor,
+  clearScriptDraft,
   deleteScript,
   runScript,
   exportScript,
@@ -55,43 +58,24 @@ const {
   onBinarySelectChange,
 } = useScripts();
 
-// B1：拖拽排序复用 useDragSort——本列表（脚本）重排，浏览器任务 / 脚本 / HTTP 登录任务
-// 三组顺序均随请求全量持久化（后端 order 接口整体替换，漏传的一组会被清空）
-const { tasks: browserTasks } = useTasks();
-const { httpTasks } = useHttpTasks();
-const drag = useDragSort(scripts, { tasks: browserTasks, scripts, http: httpTasks });
-
-// 首拉在途：空列表可能只是「还没拉到」，先给加载态再判空（避免首屏闪「暂无自定义脚本」）
 const directory = useTaskDirectory();
-const listLoading = computed(() => directory.loading.value && !directory.loaded.value);
 
 // ===== 列表态 / 编辑态：两态由「草稿是否为空」表达，`?task=<id>` 只是意图 =====
 const currentId = computed(() => editingTask.value?.id ?? "");
 
-const { resolve, openIfNeeded, syncQuery, clearQuery } = useTaskEditorQuery({
+const isEditing = computed(() => !!editingTask.value);
+
+const { resolve, syncQuery: openEditor, returnToList, startNew } = useTaskEditorQuery({
   exists: (id) => scripts.value.some((s) => s.id === id),
-  open: (id) => showScriptEditor(id),
+  open: showScriptEditor,
+  close: closeScriptEditor,
+  discard: clearScriptDraft,
+  hasDraft: () => isEditing.value,
   currentId: () => currentId.value,
 });
 
-const isEditing = computed(() => !!editingTask.value);
-
-function openEditor(scriptId: string): void {
-  // 地址栏与编辑器一起走：query 让刷新/返回保持编辑态
-  syncQuery(scriptId);
-  openIfNeeded(scriptId);
-}
-
-/** 返回列表：先撤 query（浏览器返回即列表），再关编辑器（在途改动补一发保存） */
-async function closeEditor(): Promise<void> {
-  clearQuery();
-  await closeScriptEditor();
-}
-
-/** 新建：ID 由用户命名，故先给一份草稿（不落盘），补上 ID 后自动保存创建 */
 function onNewScript(): void {
-  clearQuery();
-  createScriptDraft();
+  void startNew(createScriptDraft);
 }
 
 /**
@@ -100,7 +84,7 @@ function onNewScript(): void {
  */
 watch(isNewDraft, (isNew) => {
   const id = currentId.value;
-  if (!isNew && id) syncQuery(id);
+  if (!isNew && id) openEditor(id);
 });
 
 // ===== 搜索：纯前端过滤（名称 / 脚本 ID / 描述） =====
@@ -116,6 +100,7 @@ const visibleScripts = computed(() => {
       (script.description ?? "").toLowerCase().includes(q),
   );
 });
+const drag = useDragSort(scripts, (ids) => directory.saveTaskOrder("scripts", ids), visibleScripts);
 
 // 行尾 ⋯ 菜单的开合 / 外部点击 / Esc / 键盘导航已收口进 AppDropdownMenu（E6），
 // 本组件不再持任何菜单状态。
@@ -128,14 +113,10 @@ const visibleScripts = computed(() => {
  */
 async function onImportScript(): Promise<void> {
   const id = await importScript();
-  if (id) syncQuery(id);
+  if (id) openEditor(id);
 }
 
 // ===== 编辑态派生 =====
-/** 自动保存状态字（缺口优先，见 utils/autosave；新建未落盘时也不能说"改动自动保存"） */
-const autosaveText = computed(() =>
-  autosaveLabel(autosaveState.value, draftGapsNow.value, isNewDraft.value),
-);
 
 /** 未落盘的草稿不可运行（磁盘上还没有这个脚本） */
 const canRun = computed(() => !editingTask.value?._isNew && !!currentId.value);
@@ -169,27 +150,30 @@ onMounted(async () => {
   <div v-if="!isEditing" class="tsk-list-page">
     <div class="tsk-toolbar">
       <h2 class="tsk-title">自定义脚本</h2>
-      <input
-        v-model="searchQuery"
-        class="tsk-search"
-        type="text"
-        placeholder="搜索名称 / 脚本 ID / 描述"
-        aria-label="搜索脚本"
-      />
-      <CommunityTasksEntry />
-      <button type="button" class="btn btn-sm" title="从文件导入脚本（.py / .sh / .bat / .cmd / .txt）" @click="onImportScript">
-        <IconApp name="upload" class="icon-sm" />
-        从文件导入
-      </button>
-      <button type="button" class="btn btn-sm btn-primary" @click="onNewScript">
-        <IconApp name="plus" class="icon-sm" />
-        新建脚本
-      </button>
+      <div v-if="directory.loaded.value" class="tsk-toolbar-actions">
+        <TaskListSearch v-model="searchQuery" label="搜索脚本" placeholder="搜索名称 / ID / 描述" />
+        <CommunityTasksEntry v-if="scripts.length" />
+        <button type="button" class="btn btn-sm" title="从文件导入脚本（.py / .sh / .bat / .cmd / .txt）" @click="onImportScript">
+          <IconApp name="upload" class="icon-sm" />
+          导入文件
+        </button>
+        <button v-if="scripts.length" type="button" class="btn btn-sm btn-primary" @click="onNewScript">
+          <IconApp name="plus" class="icon-sm" />
+          新建脚本
+        </button>
+      </div>
     </div>
 
-    <div class="card tsk-table-card">
+    <ListLoadError
+      v-if="directory.loadFailed.value"
+      title="脚本加载失败"
+      :cached="directory.loaded.value"
+      :loading="directory.loading.value"
+      @retry="directory.fetchDirectory(true)"
+    />
+    <div v-if="directory.loaded.value || !directory.loadFailed.value" class="card tsk-table-card">
       <table class="tsk-table">
-        <colgroup>
+        <colgroup v-if="scripts.length">
           <col class="tsk-col-drag" />
           <col class="tsk-col-name" />
           <col class="tsk-col-id" />
@@ -197,9 +181,9 @@ onMounted(async () => {
           <col class="tsk-col-mtime" />
           <col class="tsk-col-actions" />
         </colgroup>
-        <thead>
+        <thead v-if="scripts.length">
           <tr>
-            <th scope="col" class="tsk-drag-cell"></th>
+            <th scope="col" class="tsk-drag-cell"><span class="sr-only">排序</span></th>
             <th scope="col">名称</th>
             <th scope="col" class="tsk-cell-id">脚本 ID</th>
             <th scope="col" class="tsk-cell-binary">执行程序</th>
@@ -208,7 +192,7 @@ onMounted(async () => {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="listLoading">
+          <tr v-if="!directory.loaded.value">
             <td colspan="6">
               <div class="loading-state"><div class="spinner"></div><p>正在加载脚本…</p></div>
             </td>
@@ -217,11 +201,9 @@ onMounted(async () => {
             <td colspan="6">
               <EmptyState icon="code" :stroke-width="1.5" title="暂无自定义脚本" description="脚本用于定时执行的辅助动作（打卡、签到等），也可以作为方案「登录方式 · 自定义脚本」的登录逻辑；支持 Python、Shell 或任意可执行程序">
                 <template #actions>
+                  <CommunityTasksEntry>从社区导入</CommunityTasksEntry>
                   <button type="button" class="btn btn-sm btn-primary" @click="onNewScript">
                     <IconApp name="plus" />新建脚本
-                  </button>
-                  <button type="button" class="btn btn-sm" @click="onImportScript">
-                    <IconApp name="upload" class="icon-sm" />从文件导入
                   </button>
                 </template>
               </EmptyState>
@@ -235,50 +217,18 @@ onMounted(async () => {
           <tr
             v-for="script in visibleScripts"
             :key="script.id"
-            data-draggable-list
-            @dragstart="drag.handleDragStart($event, drag.indexOf(script.id))"
-            @dragover="drag.onDragOver($event, drag.indexOf(script.id))"
-            @drop="drag.onDrop($event, drag.indexOf(script.id))"
-            @dragend="drag.onDragEnd($event)"
+            v-bind="drag.rowBindings(script.id)"
             @click="openEditor(script.id)"
           >
-            <td class="tsk-drag-cell" @click.stop>
-              <div class="tsk-order-group">
-                <!-- 拖拽把手是指针专用装饰：键盘排序走旁边「上移 / 下移」按钮，
-                     屏读器不播报避免与按钮重复（no-static 由此豁免） -->
-                <div
-                  class="task-drag-handle"
-                  title="拖拽排序"
-                  aria-hidden="true"
-                  @mousedown="drag.onHandleMouseDown($event)"
-                  @mouseup="drag.onHandleMouseUp($event)"
-                >
-                  <IconApp name="list" class="icon-sm" />
-                </div>
-                <button
-                  type="button"
-                  class="tsk-order-btn"
-                  :title="`上移：${script.name || script.id}`"
-                  :aria-label="`上移：${script.name || script.id}`"
-                  :disabled="drag.indexOf(script.id) === 0"
-                  @click="drag.moveBy(script.id, -1)"
-                >
-                  <IconApp name="chevron-up" class="icon-sm" />
-                </button>
-                <button
-                  type="button"
-                  class="tsk-order-btn"
-                  :title="`下移：${script.name || script.id}`"
-                  :aria-label="`下移：${script.name || script.id}`"
-                  :disabled="drag.indexOf(script.id) === scripts.length - 1"
-                  @click="drag.moveBy(script.id, 1)"
-                >
-                  <IconApp name="chevron-down" class="icon-sm" />
-                </button>
-              </div>
-            </td>
+            <TaskOrderCell
+              :name="script.name || script.id"
+              :position="drag.indexOf(script.id)"
+              :count="visibleScripts.length"
+              :saving="drag.saving.value"
+              :move="(delta) => drag.moveBy(script.id, delta)"
+            />
             <td>
-              <span class="tsk-name">{{ script.name || script.id }}</span>
+              <span class="tsk-name" :title="script.name || script.id">{{ script.name || script.id }}</span>
               <span v-if="script.id.includes('.')" class="tsk-name-sub">旧版脚本，打开后另存为新 ID</span>
               <span v-if="script.description" class="tsk-name-sub">{{ script.description }}</span>
             </td>
@@ -313,7 +263,7 @@ onMounted(async () => {
         <span>共 {{ scripts.length }} 个脚本</span>
         <span v-if="searchQuery.trim()">· {{ visibleScripts.length }} 个匹配</span>
         <span class="tsk-spacer"></span>
-        <span>点行进入编辑 · 改动自动保存</span>
+        <span class="tsk-foot-hint">点行进入编辑 · 改动自动保存</span>
       </div>
     </div>
   </div>
@@ -321,7 +271,7 @@ onMounted(async () => {
   <!-- ==================== 编辑态（二级页） ==================== -->
   <div v-else-if="editingTask" class="tsk-editor-page">
     <div class="tsk-crumb">
-      <button type="button" class="tsk-crumb-back" @click="closeEditor">
+      <button type="button" class="tsk-crumb-back" @click="returnToList">
         <IconApp name="chevron-down" class="icon-sm tsk-crumb-icon" />
         返回脚本
       </button>
@@ -331,7 +281,7 @@ onMounted(async () => {
 
     <div class="tsk-editor-head">
       <h2 class="tsk-editor-title">{{ editingTask.name || editingTask.id || '新建脚本' }}</h2>
-      <span :class="autosaveText.cls">{{ autosaveText.text }}</span>
+      <TaskSaveStatus :state="autosaveDisplayState" :gaps="draftGapsNow" :is-new="isNewDraft" @retry="retrySave" />
       <span class="tsk-spacer"></span>
       <button
         v-if="canRun"
@@ -531,10 +481,5 @@ onMounted(async () => {
 /* 解释器徽标的视觉已收敛到全局 `.chip--dense` / `.chip--muted`（components/chip.css）：
    Python 是默认项故弱化显示，其余（自定义程序）按默认主色提示。 */
 
-/* 描述并入名称格后本表没有独立的弹性列，让名称列吃剩余宽度
-   （fixed 布局下 auto 列分得剩余空间）。列宽分叉走共享类的 --tsk-col-name-w
-   变量口，不在 scoped 直改共享类声明值。 */
-.tsk-table-card .tsk-table {
-  --tsk-col-name-w: auto;
-}
+
 </style>

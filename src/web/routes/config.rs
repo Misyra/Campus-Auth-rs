@@ -1492,6 +1492,7 @@ mod tests {
         RuntimeConfig {
             network: Default::default(),
             browser: BrowserSettings::default(),
+            persistent_browser_session: Default::default(),
             monitor: MonitorSettings::default(),
             pause: PauseSettings::default(),
             logging: LoggingSettings::default(),

@@ -38,7 +38,7 @@ const persistentDescription = computed(() =>
     >
       <template #label>登录完成后保持浏览器进程</template>
       <label class="toggle setting-row-switch">
-        <input type="checkbox" v-model="config.config.worker.keep_alive" />
+        <input id="settings-worker-keep-alive" type="checkbox" v-model="config.config.worker.keep_alive" />
         <span class="toggle-slider"></span>
         <span class="sr-only">登录完成后保持浏览器进程</span>
       </label>

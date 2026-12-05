@@ -46,8 +46,8 @@ const routes = [
     name: "settings",
     meta: { title: "设置" },
     component: () => import("@/views/SettingsView.vue"),
-    // 阶段 4③：设置页改单路由 + 分区锚点（/settings#<id>），分区内导航由页内
-    // sticky tab 条承担。旧分类子路由全部保留**路由名**并重定向到对应锚点——
+    // 设置分区使用 /settings#<id>，导航切换分区时继续使用同一个设置页面。
+    // 旧分类子路由保留路由名并重定向到对应分区。
     // 书签深链（/settings/browser）与程序化 push({ name: "settings-tasks" })
     // （DashboardView 环境横幅、AboutView 修复入口、useUi 浏览器引导）都经
     // 这批重定向继续可达；重定向在守卫前解析，beforEach 看到的目标已是 settings。
@@ -89,18 +89,19 @@ router.beforeEach(async (to, from) => {
   }
   // OpenWrt 的浏览器/任务分区裁剪已改为 schema 装配期过滤（views/settings/schema.ts），
   // 旧 settings-* 子路由名经重定向解析后不再出现为导航目标，此处无需再拦
-  const { dirty, fetchConfig, saveFailed } = useConfig();
+  const { dirty, discardConfigDraft } = useConfig();
   // 仅当真正离开设置区域（含子路由）才拦截；设置页内部切换不打扰用户
   if (dirty.value && from.path.startsWith("/settings") && !to.path.startsWith("/settings")) {
     const { confirm } = useConfirm();
     const ok = await confirm({
       title: "未保存的修改",
-      message: "当前设置有未保存的修改，确定要离开吗？离开后未保存的修改将丢失。",
+      message: "离开后将恢复上次保存的设置。",
+      confirmText: "放弃并离开",
+      danger: true,
     });
     // 仅 true 才放行离开；取消/被抢占（null）都阻止导航，保留 dirty 现状（A10）
     if (!ok) return false;
-    await fetchConfig();
-    saveFailed.value = false;
+    discardConfigDraft();
   }
   return true;
 });

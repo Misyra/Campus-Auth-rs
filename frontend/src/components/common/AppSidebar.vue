@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import IconApp from "@/components/common/IconApp.vue";
+import AppDropdownMenu from "@/components/common/AppDropdownMenu.vue";
+import AppDropdownMenuItem from "@/components/common/AppDropdownMenuItem.vue";
 // 侧边导航栏（替代原 sidebar.html）。
 // 路由驱动高亮。导航按「配置对象」组织而非功能清单——每项对应唯一的数据归属：
 //   仪表盘 = 状态总览
@@ -16,16 +18,37 @@ import IconApp from "@/components/common/IconApp.vue";
 // 设置为单入口（阶段 4③）：不再展开二级目录，分区内导航由设置页 sticky 顶部
 // tab 条承担（schema 见 views/settings/schema.ts）。
 
-import { computed, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useStatus } from "@/composables/useStatus";
 import { useUi } from "@/composables/useUi";
 import { activeChildId, TASK_NAV_CHILDREN } from "@/utils/navTree";
+import { loadStored, saveStored } from "@/utils/storage";
 
 const route = useRoute();
 const router = useRouter();
 const { status, busy } = useStatus();
 const { quitApp } = useUi();
+
+const SIDEBAR_STORAGE_KEY = "sidebar-layout";
+const collapsed = ref(loadStored(SIDEBAR_STORAGE_KEY, { collapsed: false }).collapsed === true);
+const mobileViewport = window.matchMedia("(max-width: 768px)");
+const isMobile = ref(mobileViewport.matches);
+const compact = computed(() => collapsed.value && !isMobile.value);
+const collapseLabel = computed(() => compact.value ? "展开侧边栏" : "收起侧边栏");
+
+// 对齐底栏断点。进入窄屏时卸载桌面浮层，回到桌面后恢复偏好。
+function syncViewport(event: MediaQueryListEvent): void {
+  isMobile.value = event.matches;
+}
+
+onMounted(() => mobileViewport.addEventListener("change", syncViewport));
+onUnmounted(() => mobileViewport.removeEventListener("change", syncViewport));
+
+function toggleSidebar(): void {
+  collapsed.value = !collapsed.value;
+  saveStored(SIDEBAR_STORAGE_KEY, { collapsed: collapsed.value });
+}
 
 /** 任务页各子路由的名字都以 tasks 开头；设置页同理用 settings 前缀判定高亮 */
 const onTasks = computed(() => String(route.name).startsWith("tasks"));
@@ -55,7 +78,7 @@ function navigate(name: string): void {
 </script>
 
 <template>
-  <nav class="sidebar" aria-label="主要导航">
+  <nav class="sidebar" :class="{ 'sidebar--collapsed': compact }" aria-label="主要导航">
     <div class="sidebar-header">
       <div class="logo">
         <span class="logo-icon logo-mark" role="img" aria-label="认证喵 Campus-Auth"></span>
@@ -66,23 +89,40 @@ function navigate(name: string): void {
       </div>
     </div>
 
-    <div class="nav-links">
-      <button class="nav-item" :class="{ active: route.name === 'dashboard' }" :aria-current="route.name === 'dashboard' ? 'page' : undefined" @click="navigate('dashboard')" title="仪表盘">
+    <div id="sidebar-links" class="nav-links">
+      <button class="nav-item" :class="{ active: route.name === 'dashboard' }" :aria-current="route.name === 'dashboard' ? 'page' : undefined" @click="navigate('dashboard')" aria-label="仪表盘" title="仪表盘">
         <IconApp name="grid" class="nav-icon" />
-        <span>仪表盘</span>
+        <span class="sidebar-label">仪表盘</span>
       </button>
 
-      <button class="nav-item" :class="{ active: route.name === 'profiles' }" :aria-current="route.name === 'profiles' ? 'page' : undefined" @click="navigate('profiles')" title="配置方案（账号、认证地址、匹配规则、登录方式）">
+      <button class="nav-item" :class="{ active: route.name === 'profiles' }" :aria-current="route.name === 'profiles' ? 'page' : undefined" @click="navigate('profiles')" aria-label="方案" title="配置方案（账号、认证地址、匹配规则、登录方式）">
         <IconApp name="wifi" class="nav-icon" />
-        <span>方案</span>
+        <span class="sidebar-label">方案</span>
       </button>
 
+      <AppDropdownMenu v-if="compact" :modal="false" side="right" align="start" :side-offset="14" content-class="sidebar-task-menu">
+        <template #trigger>
+          <button type="button" class="nav-item" :class="{ active: onTasks }" aria-label="任务" title="任务">
+            <IconApp name="file-text" class="nav-icon" />
+          </button>
+        </template>
+        <AppDropdownMenuItem
+          v-for="child in TASK_NAV_CHILDREN"
+          :key="child.id"
+          :title="child.title"
+          :aria-current="activeTaskChild === child.id ? 'page' : undefined"
+          @select="navigate(child.name)"
+        >
+          <IconApp :name="child.icon" class="icon-sm" />
+          {{ child.label }}
+        </AppDropdownMenuItem>
+      </AppDropdownMenu>
       <!-- 任务：一级项本身不指向页面，而是这一组子项的展开/收起开关（整行可点，
            caret 是它的状态指示器而非第二个按钮）。此前一级项"点主体=跳浏览器任务、
            点 caret=展开"，看似两全，实际是"点了主体页面就跳走、想展开子项却得瞄准
            那个小箭头"——用户要的是文件夹语义：点一下，子项开合，页不动。
            子项各自指向页面，`/tasks` 的 redirect 与深链仍落在 `tasks-browser`。 -->
-      <div class="nav-group" :class="{ 'nav-group--open': tasksExpanded }">
+      <div v-else class="nav-group" :class="{ 'nav-group--open': tasksExpanded }">
         <button
           class="nav-item nav-item--group"
           :class="{ active: onTasks }"
@@ -123,24 +163,37 @@ function navigate(name: string): void {
            侧栏不再展开子项；分区的锚点（/settings#<id>）由页内 tab 与命令面板承担。 -->
       <button type="button" class="nav-item" :class="{ active: onSettings }"
         :aria-current="onSettings ? 'page' : undefined" @click="navigate('settings')"
+        aria-label="设置"
         title="设置（网络检测 / 登录与时段 / 浏览器 / 任务与环境 / 系统 / 更新与日志 / 推送通知 / 外观）">
-        <IconApp name="settings" class="nav-icon" /><span>设置</span>
+        <IconApp name="settings" class="nav-icon" /><span class="sidebar-label">设置</span>
       </button>
 
-      <button class="nav-item" :class="{ active: route.name === 'about' }" :aria-current="route.name === 'about' ? 'page' : undefined" @click="navigate('about')" title="关于">
+      <button class="nav-item" :class="{ active: route.name === 'about' }" :aria-current="route.name === 'about' ? 'page' : undefined" @click="navigate('about')" aria-label="关于" title="关于">
         <IconApp name="info" class="nav-icon" />
-        <span>关于</span>
+        <span class="sidebar-label">关于</span>
       </button>
     </div>
 
     <div class="sidebar-footer">
-      <div class="status-badge" :class="status.monitoring ? 'online' : 'offline'">
+      <div class="status-badge" :class="status.monitoring ? 'online' : 'offline'" :title="status.monitoring ? '运行中' : '已停止'">
         <span class="status-dot"></span>
-        {{ status.monitoring ? "运行中" : "已停止" }}
+        <span class="sidebar-status-label">{{ status.monitoring ? "运行中" : "已停止" }}</span>
       </div>
-      <button class="btn quit-btn" @click="quitApp" :disabled="busy.monitor" title="退出应用">
+      <button class="btn quit-btn" @click="quitApp" :disabled="busy.monitor" aria-label="退出应用" title="退出应用">
         <IconApp name="log-out" />
-        退出
+        <span class="sidebar-label">退出</span>
+      </button>
+      <button
+        type="button"
+        class="sidebar-toggle"
+        :aria-label="collapseLabel"
+        :title="collapseLabel"
+        :aria-expanded="!compact"
+        aria-controls="sidebar-links"
+        @click="toggleSidebar"
+      >
+        <IconApp name="chevron-down" class="sidebar-toggle-icon" />
+        <span class="sidebar-label">{{ collapseLabel }}</span>
       </button>
     </div>
   </nav>

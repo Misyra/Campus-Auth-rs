@@ -24,9 +24,10 @@ import { AUTOSAVE_DEBOUNCE_MS, autosaveLabel, createAutosaveController, gapBlock
 describe("autosaveLabel", () => {
   it("无缺口时按状态机给出四态文案", () => {
     expect(autosaveLabel("idle").text).toBe("改动自动保存");
+    expect(autosaveLabel("pending").text).toBe("等待保存…");
     expect(autosaveLabel("saving").text).toBe("保存中…");
     expect(autosaveLabel("saved").text).toBe("已保存 · 刚刚");
-    expect(autosaveLabel("error").text).toBe("保存失败，修改后自动重试");
+    expect(autosaveLabel("error").text).toBe("保存失败");
   });
 
   it("缺口非空时改口「暂未保存」，并带缺口数量", () => {
@@ -53,7 +54,7 @@ describe("autosaveLabel", () => {
     // 已经存下去过 / 正在存 / 存失败：磁盘上那份的存在性有别的说法，不再提"尚未创建"
     expect(autosaveLabel("saved", [], true).text).toBe("已保存 · 刚刚");
     expect(autosaveLabel("saving", [], true).text).toBe("保存中…");
-    expect(autosaveLabel("error", [], true).text).toBe("保存失败，修改后自动重试");
+    expect(autosaveLabel("error", [], true).text).toBe("保存失败");
   });
 
   it("缺口优先于新建态（缺 ID 的新脚本先说要补什么）", () => {
@@ -74,7 +75,11 @@ interface TestDraft {
  * `manual` = 落盘挂起不自动完成（由测试自己 resolve / reject）：验证"在途响应后到"与
  * detached 语义这两条，恰恰要靠"请求还没回来"才暴露得出来。
  */
-function harness(options: { blocked?: (draft: TestDraft) => boolean; manual?: boolean } = {}) {
+function harness(options: {
+  blocked?: (draft: TestDraft) => boolean;
+  fingerprintOf?: (draft: TestDraft) => string | null;
+  manual?: boolean;
+} = {}) {
   const draft = ref<TestDraft | null>(null);
   const calls: TestDraft[] = [];
   const savedIds: string[] = [];
@@ -83,7 +88,7 @@ function harness(options: { blocked?: (draft: TestDraft) => boolean; manual?: bo
   const controller = createAutosaveController<TestDraft>({
     draft,
     idOf: (d) => d.id,
-    fingerprintOf: (d) => JSON.stringify({ id: d.id, text: d.text }),
+    fingerprintOf: options.fingerprintOf ?? ((d) => JSON.stringify({ id: d.id, text: d.text })),
     blockReasonOf: (d) => (options.blocked?.(d) ? "改动未保存：还缺 文本" : null),
     persist: (d) => {
       calls.push({ ...d });
@@ -114,13 +119,21 @@ describe("createAutosaveController", () => {
       h.open({ id: "a", text: "1" });
 
       h.draft.value!.text = "2";
+      expect(h.controller.hasUnsavedChanges.value).toBe(true);
+      expect(h.controller.displayState.value).toBe("pending");
       await vi.advanceTimersByTimeAsync(DEBOUNCE - 1);
       expect(h.calls, "debounce 未到点").toHaveLength(0);
 
       await vi.advanceTimersByTimeAsync(1);
       expect(h.calls).toEqual([{ id: "a", text: "2" }]);
       expect(h.controller.autosaveState.value).toBe("saved");
+      expect(h.controller.hasUnsavedChanges.value).toBe(false);
       expect(h.savedIds).toEqual(["a"]);
+
+      h.draft.value!.text = "3";
+      expect(h.controller.displayState.value).toBe("pending");
+      h.draft.value!.text = "2";
+      expect(h.controller.displayState.value).toBe("saved");
     } finally {
       vi.useRealTimers();
     }
@@ -166,6 +179,7 @@ describe("createAutosaveController", () => {
 
       h.draft.value!.text = "";
       await vi.advanceTimersByTimeAsync(DEBOUNCE * 2);
+      expect(h.controller.hasUnsavedChanges.value).toBe(true);
       expect(h.calls, "发出去必被后端拒").toHaveLength(0);
       expect(h.toasts, "用户正在逐项填写，别拿 toast 打断").toHaveLength(0);
       expect(h.controller.autosaveState.value).toBe("idle");
@@ -183,6 +197,39 @@ describe("createAutosaveController", () => {
     }
   });
 
+  it("离开确认覆盖无法生成载荷的草稿，恢复或放弃后取消确认", () => {
+    const h = harness({ fingerprintOf: (draft) => draft.text === "{" ? null : draft.text });
+    h.open({ id: "a", text: "{}" });
+    expect(h.controller.hasUnsavedChanges.value).toBe(false);
+
+    h.draft.value!.text = "{";
+    expect(h.controller.hasUnsavedChanges.value).toBe(true);
+    h.draft.value!.text = "{}";
+    expect(h.controller.hasUnsavedChanges.value).toBe(false);
+
+    h.draft.value!.text = "{";
+    h.controller.clear();
+    expect(h.controller.hasUnsavedChanges.value).toBe(false);
+  });
+
+  it("切换草稿并完成新任务写入后，较早的在途写入仍触发离开确认", async () => {
+    const h = harness({ manual: true });
+    h.open({ id: "a", text: "初始值" });
+    h.draft.value!.text = "旧任务改动";
+    const older = h.controller.flush("switch");
+    h.open({ id: "b", text: "另一个初始值" });
+    expect(h.controller.hasUnsavedChanges.value).toBe(true);
+
+    h.draft.value!.text = "新任务改动";
+    const newer = h.controller.saveNow(h.draft.value!);
+    h.gates[1].resolve();
+    await newer;
+    expect(h.controller.hasUnsavedChanges.value).toBe(true);
+    h.gates[0].resolve();
+    await older;
+    expect(h.controller.hasUnsavedChanges.value).toBe(false);
+  });
+
   it("关闭编辑器会补发在途改动（「退出即生效」）", async () => {
     vi.useFakeTimers();
     try {
@@ -193,6 +240,26 @@ describe("createAutosaveController", () => {
       await h.controller.flush("close");
       expect(h.calls).toEqual([{ id: "a", text: "2" }]);
       expect(h.controller.autosaveState.value).toBe("saved");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("关闭时等待已发出的保存，失败后重试并保留未保存草稿", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ manual: true });
+      h.open({ id: "a", text: "初始" });
+      h.draft.value!.text = "修改";
+      await vi.advanceTimersByTimeAsync(DEBOUNCE);
+      const closing = h.controller.flush("close");
+      expect(h.calls).toHaveLength(1);
+      h.gates[0].reject(new Error("请求失败"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.calls).toHaveLength(2);
+      h.gates[1].reject(new Error("重试失败"));
+      expect(await closing).toBe(false);
+      expect(h.draft.value?.text).toBe("修改");
     } finally {
       vi.useRealTimers();
     }
@@ -225,7 +292,7 @@ describe("createAutosaveController", () => {
     }
   });
 
-  it("慢响应后到：旧一发不接管状态字，但它的成功仍要认下「这份草稿已落盘」", async () => {
+  it("同一任务等待上一笔写完，期间多次编辑只续写最新内容", async () => {
     vi.useFakeTimers();
     try {
       const h = harness({ manual: true });
@@ -237,18 +304,65 @@ describe("createAutosaveController", () => {
 
       h.draft.value!.text = "3";
       await vi.advanceTimersByTimeAsync(DEBOUNCE);
-
-      h.gates[0].resolve(); // 旧的那一发先回来
+      expect(h.calls.map(({ text }) => text)).toEqual(["2"]);
+      h.draft.value!.text = "4";
+      await vi.advanceTimersByTimeAsync(DEBOUNCE);
+      h.gates[0].resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(h.controller.autosaveState.value, "旧响应不得改写状态字").toBe("saving");
-      // 但它确实写成功了：`_isNew` 必须翻（否则定时任务之后每次自动保存都 POST 一个
-      // 已存在的 id → 409），只是基线/状态字留给接管的那一发
-      expect(h.savedIds, "被顶掉的成功也要认").toEqual(["a"]);
+      expect(h.calls.map(({ text }) => text)).toEqual(["2", "4"]);
+      expect(h.controller.autosaveState.value).toBe("saving");
+      expect(h.savedIds).toEqual(["a"]);
 
       h.gates[1].resolve();
       await vi.advanceTimersByTimeAsync(0);
       expect(h.controller.autosaveState.value).toBe("saved");
       expect(h.savedIds).toEqual(["a", "a"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("在途保存期间改回原内容，旧写入完成后也会提交还原值", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ manual: true });
+      h.open({ id: "a", text: "原值" });
+      h.draft.value!.text = "中间值";
+      await vi.advanceTimersByTimeAsync(DEBOUNCE);
+      h.draft.value!.text = "原值";
+      await vi.advanceTimersByTimeAsync(DEBOUNCE);
+      expect(h.calls.map(({ text }) => text)).toEqual(["中间值"]);
+
+      h.gates[0].resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.calls.map(({ text }) => text)).toEqual(["中间值", "原值"]);
+      h.gates[1].resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.controller.hasUnsavedChanges.value).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("关闭编辑器会等待已排队的最新写入", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ manual: true });
+      h.open({ id: "a", text: "原值" });
+      h.draft.value!.text = "第一笔";
+      await vi.advanceTimersByTimeAsync(DEBOUNCE);
+      h.draft.value!.text = "最新值";
+      await vi.advanceTimersByTimeAsync(DEBOUNCE);
+      const closed = vi.fn();
+      const closing = h.controller.flush("close").then(closed);
+
+      h.gates[0].resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.calls.map(({ text }) => text)).toEqual(["第一笔", "最新值"]);
+      expect(closed).not.toHaveBeenCalled();
+      h.gates[1].resolve();
+      await closing;
+      expect(closed).toHaveBeenCalledWith(true);
     } finally {
       vi.useRealTimers();
     }
@@ -318,6 +432,14 @@ describe("createAutosaveController", () => {
       expect(h.controller.autosaveState.value).toBe("error");
       expect(h.toasts).toEqual([[false, "boom"]]);
       expect(h.savedIds).toEqual([]);
+
+      const retried = h.controller.retry();
+      expect(h.controller.displayState.value).toBe("saving");
+      await h.controller.retry();
+      expect(h.calls).toEqual([{ id: "a", text: "2" }, { id: "a", text: "2" }]);
+      h.gates[1].resolve();
+      await retried;
+      expect(h.controller.displayState.value).toBe("saved");
     } finally {
       vi.useRealTimers();
     }

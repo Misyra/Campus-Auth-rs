@@ -12,7 +12,7 @@
  * ② 同一份数据有了设置页与方案页两个可写入口，「改哪边才生效」无从判断。
  */
 
-import { reactive, ref, watch, nextTick } from "vue";
+import { reactive, ref, watch } from "vue";
 import type { Config, SaveConfigPayload } from "../api/types";
 import { configApi, autostartApi, pureModeApi } from "../api";
 import { ApiError, extractApiError } from "../api/client";
@@ -20,7 +20,7 @@ import { DEFAULT_CONFIG } from "../utils/constants";
 import { frontendLogger } from "../utils/logger";
 import { createFetchGuard } from "../utils/guards";
 import { useStatus } from "./useStatus";
-import { CONFIG_RANGES, validateRangeValues } from "../utils/configRanges";
+import { CONFIG_RANGES, validateRangeValues, type ConfigRangeError } from "../utils/configRanges";
 import { useToast } from "./useToast";
 
 const config = reactive<Config>(structuredClone(DEFAULT_CONFIG));
@@ -37,27 +37,24 @@ const configLoadFailed = ref(false);
 // 会用表单里的旧值把它覆盖回去。
 const pureMode = ref(true);
 const pureModeLoading = ref(false);
+let pureModeWriteEpoch = 0;
 
-let loadingConfig = false;
 let saveSeq = 0;
 let saveAbort: AbortController | null = null;
 // G20：fetchConfig 请求序号（epoch）守卫——并发/迟到的旧响应不得写入状态，
 // 否则会无条件把 dirty 置 false 清掉用户编辑标记
 let fetchConfigEpoch = 0;
+let foregroundConfigLoad: number | null = null;
 
 // 深监听配置变更 → 与最近一次已保存快照比对得出 dirty（加载期间抑制）。
 // 早先版本是单向闩锁（动过即 dirty=true，仅保存/重载复位），开关关了再打开
 // 仍显示"已变更"；现改为快照比对：值回原样 dirty 自动消失。
 // P12：回调仅做一次 JSON.stringify 比对（配置体量小，开销可忽略），无需防抖；
-// flush 'post'（渲染后微任务批量执行）。异步化后 fetchConfig 需在复位 loadingConfig
-// 前 await nextTick()，让加载期间的赋值在抑制窗口内跑完回调（见 fetchConfig 内注释）。
+// flush 'post' 在赋值完成后批量更新，整表加载可同步建立新快照。
 let savedSnapshot = JSON.stringify(config);
-// 程序化写入（服务端已即时保存的日志级别等）期间抑制 dirty 比对，结束后同步快照
-let suppressDirty = false;
 watch(
   config,
   () => {
-    if (loadingConfig || suppressDirty) return;
     dirty.value = JSON.stringify(config) !== savedSnapshot;
   },
   { deep: true, flush: "post" },
@@ -68,14 +65,47 @@ watch(
 
 const { busy } = useStatus();
 
-/** 拉取后端配置并写入表单；加载期间抑制 dirty，成功后以加载结果为新快照 */
-async function fetchConfig(): Promise<void> {
+/** 恢复最近确认的配置，同时让以旧草稿为起点的在途读取失效。 */
+function discardConfigDraft(): void {
+  fetchConfigEpoch++;
+  foregroundConfigLoad = null;
+  Object.assign(config, JSON.parse(savedSnapshot) as Config);
+  dirty.value = false;
+  saveFailed.value = false;
+}
+
+/** 即时保存只更新已确认的字段，其余草稿继续保留。 */
+function applySavedField<Section extends keyof Config, Field extends keyof Config[Section]>(
+  section: Section, field: Field, value: Config[Section][Field],
+): void {
+  const saved = JSON.parse(savedSnapshot) as Config;
+  saved[section][field] = value;
+  savedSnapshot = JSON.stringify(saved);
+  config[section][field] = value;
+  dirty.value = JSON.stringify(config) !== savedSnapshot;
+}
+
+/** 拉取配置。后台刷新和手动重载保留请求期间的编辑或保存。 */
+async function fetchConfig({ background = false, reload = false } = {}): Promise<"applied" | "skipped" | "failed"> {
+  const protectChanges = background || reload;
+  const startingSnapshot = protectChanges ? JSON.stringify(config) : undefined;
+  if (background && (foregroundConfigLoad !== null || busy.save || startingSnapshot !== savedSnapshot)) return "skipped";
+  const startingSave = saveSeq;
+  const saveInProgress = busy.save;
   // G20：仅最新一次请求可写状态；迟到的旧响应直接丢弃
   const epoch = ++fetchConfigEpoch;
+  if (!background) foregroundConfigLoad = epoch;
+  const isStale = () => epoch !== fetchConfigEpoch || (protectChanges && (
+    saveInProgress || busy.save || saveSeq !== startingSave || JSON.stringify(config) !== startingSnapshot
+  ));
+  let diskReloaded = !reload;
   try {
+    if (reload) {
+      await configApi.reload();
+      diskReloaded = true;
+    }
     const data = await configApi.fetch();
-    if (epoch !== fetchConfigEpoch) return;
-    loadingConfig = true;
+    if (isStale()) return "skipped";
     config.browser = { ...DEFAULT_CONFIG.browser, ...(data.browser || {}) };
     config.worker = { ...DEFAULT_CONFIG.worker, ...(data.worker || {}) };
     config.monitor = { ...DEFAULT_CONFIG.monitor, ...(data.monitor || {}) };
@@ -96,47 +126,40 @@ async function fetchConfig(): Promise<void> {
     if (!config.updater.proxy_url && config.updater.proxy_port > 0) {
       config.updater.proxy_url = `http://127.0.0.1:${config.updater.proxy_port}`;
     }
-    // P12：watch 已是异步 flush，上面的加载赋值会在微任务中触发回调；
-    // 先等待一轮刷新（回调在 loadingConfig=true 窗口内执行完、不计入 dirty），
-    // 再以加载结果为新快照，保证加载不被误标为未保存修改
-    await nextTick();
-    // G20：nextTick 窗口内若又有更新的 fetchConfig 接管，交由它负责复位状态
-    if (epoch !== fetchConfigEpoch) return;
-    loadingConfig = false;
+    // 在同一个同步区间建立基准，之后发生的编辑继续由表单监听捕捉。
     savedSnapshot = JSON.stringify(config);
     dirty.value = false;
     configLoadFailed.value = false;
     frontendLogger.info("config", "配置已加载");
+    return "applied";
   } catch (error) {
-    // G20：迟到/被取代的旧请求失败同样不写状态（避免覆盖新请求的结果或误报）
-    if (epoch !== fetchConfigEpoch) return;
+    if (!diskReloaded) throw error;
+    if (isStale()) return "skipped";
+    if (background) {
+      frontendLogger.warn("config", "后台刷新配置失败", error);
+      return "failed";
+    }
     frontendLogger.error("config", "获取配置失败", error);
     // F2：首次失败 toast 提示
     configLoadFailed.value = true;
     toastOnly(false, "加载配置失败");
-    // FE1-1：本请求已置位 loadingConfig（或赋值段抛错）时必须复位——
-    // 此前 catch 不复位，「并发取代后接管的新请求又失败」会让 loadingConfig
-    // 永久停留 true，dirty deep watch 被永久抑制，设置页保存按钮失效。
-    // :102 的早退分支不复位是有意设计（被取代的请求由接管者负责）
-    loadingConfig = false;
+    return "failed";
+  } finally {
+    if (foregroundConfigLoad === epoch) foregroundConfigLoad = null;
   }
 }
 
 /** 保存前配置校验：errors 为阻断性硬错误，warnings 为需要用户知悉的疑点 */
-function validateConfig(): { errors: string[]; warnings: string[] } {
-  const errors: string[] = [];
-  const warnings: string[] = [];
+function validateConfig(): ReturnType<typeof validateRangeValues> {
+  const result = validateRangeValues(rangeValuesFromConfig());
   // 与后端 build_proxied_client 的校验口径一致
   const proxyUrl = config.updater.proxy_url;
   if (config.updater.use_proxy && proxyUrl && !/^https?:\/\//.test(proxyUrl)) {
-    warnings.push("代理地址必须以 http:// 或 https:// 开头");
+    result.warnings.push("代理地址必须以 http:// 或 https:// 开头");
   }
   // 数值字段的区间校验统一走 utils/configRanges 的单一出处（含端口）。
   // 界面上的 min/max 拦不住手工输入与程序化赋值，只有这里才是真正的闸门。
-  const rangeResult = validateRangeValues(rangeValuesFromConfig());
-  errors.push(...rangeResult.errors);
-  warnings.push(...rangeResult.warnings);
-  return { errors, warnings };
+  return result;
 }
 
 /**
@@ -199,16 +222,16 @@ function changedSections(snapshot: string): SaveSection[] {
   return SAVE_SECTIONS.filter((s) => JSON.stringify(bag[s]) !== JSON.stringify(before[s]));
 }
 
-/** 保存配置：校验硬错误阻断、警示仅提示；成功后以表单当前值刷新 dirty 快照 */
-async function saveConfig(force = false): Promise<void> {
+/** 保存配置。校验阻断时返回首个出错字段，成功时以提交值刷新快照。 */
+async function saveConfig(force = false): Promise<ConfigRangeError | undefined> {
   if (!dirty.value && !force) return;
 
   const { errors, warnings } = validateConfig();
-  if (errors.length > 0) {
-    // 硬错误阻断保存：仅写日志用户不可见，非法端口会静默保存成功
-    frontendLogger.warn("config", errors.join("；"));
-    toastOnly(false, errors.join("；"));
-    return;
+  if (errors[0]) {
+    const message = errors.map((error) => error.message).join("；");
+    frontendLogger.warn("config", message);
+    toastOnly(false, errors[0].message);
+    return errors[0];
   }
   // 警示不阻断（格式存疑的 URL、未启用检测等由用户自行判断），
   // 但必须 toast 出来——嵌入场景下用户不看日志面板
@@ -246,22 +269,20 @@ async function saveConfig(force = false): Promise<void> {
   };
 
   // ⚠ 快照必须在 `await` **之前**取。
-  // 这里等的是本次 PATCH 的载荷（载荷在下面由各段构造），所以"已提交的基准"
-  // 就是此刻的 config；PATCH 在途期间用户继续编辑产生的改动**不属于**这次提交。
-  // 原实现在 await 之后才用"当前 config"当快照，于是途中的编辑被当成已保存基准、
-  // dirty 被置 false —— 实际从未提交，属静默丢改动。
+  // 逐段保存和回退全量保存共用同一份提交值，后续编辑继续留在草稿中。
   const submittedSnapshot = JSON.stringify(config);
+  const submitted = JSON.parse(JSON.stringify(fullPayload)) as SaveConfigPayload;
 
   // 分节保存部分成功后的基准前移：以提交快照为源只吸收已落盘段——基准
   // 若停在旧值，用户把已落盘段改回旧值会因「与旧基准一致」被判无变更，
   // 重试不再包含该段，落盘值与界面静默背离（Codex 复审）。在途编辑对已
   // 落盘段的新改动不属于「已保存值」，不吸收、保持 dirty 待下次保存
-  const advanceBaseline = (applied: readonly string[]) => {
+  const advanceBaseline = (applied: readonly SaveSection[]) => {
     if (!applied.length) return;
     const snap = JSON.parse(savedSnapshot) as Record<string, unknown>;
-    const source = JSON.parse(submittedSnapshot) as Record<string, unknown>;
-    for (const section of applied) snap[section] = source[section];
+    for (const section of applied) snap[section] = submitted[section];
     savedSnapshot = JSON.stringify(snap);
+    dirty.value = JSON.stringify(config) !== savedSnapshot;
   };
 
   try {
@@ -272,16 +293,11 @@ async function saveConfig(force = false): Promise<void> {
     if (sections.length === 0) {
       // 防御路径：dirty 但所有段与快照一致（理论上仅在 config 混入非段字段时
       // 出现——目前 FormState 全部字段都已归属某个段）——走全量 PATCH 兜底
-      await configApi.patch(fullPayload, { signal: controller.signal });
+      await configApi.patch(submitted, { signal: controller.signal });
+      savedSnapshot = submittedSnapshot;
     } else {
       let fellBack = false;
-      const applied: string[] = [];
-      // 提交快照的深解析副本：段载荷的唯一来源。不能用 fullPayload——它只
-      // 是浅快照（各段与活 config 共享同一对象引用），早段 PATCH 在途时用户
-      // 对后段的编辑会穿透引用改写载荷；也不能直接读活值——落盘值会与
-      // 「保存成功后的基准（提交快照）」脱钩，随后改回快照值被判「无变更」
-      // 而漏发（Codex 三轮）。深解析彻底切断引用共享
-      const submitted = JSON.parse(submittedSnapshot) as SaveConfigPayload;
+      const applied: SaveSection[] = [];
       for (const section of sections) {
         try {
           await configApi.patchSection(section, submitted[section], {
@@ -307,23 +323,14 @@ async function saveConfig(force = false): Promise<void> {
         // 回退全量 PATCH 前同样前移已逐段落盘的段：全量失败时重试判定不失真
         // （成功则由下方整体快照前移覆盖，前移是其真子集、无冲突）
         advanceBaseline(applied);
-        await configApi.patch(fullPayload, { signal: controller.signal });
+        await configApi.patch(submitted, { signal: controller.signal });
+        savedSnapshot = submittedSnapshot;
+      } else {
+        advanceBaseline(applied);
       }
     }
-    suppressDirty = true;
-    try {
-      await nextTick();
-      // 以**已提交值**为新快照：用户把值改回原样时 dirty 自动消失。
-      // 部分段失败时不走到这里（catch 提前返回），已落盘段的基准由
-      // advanceBaseline 前移、未落盘段保持 dirty。
-      savedSnapshot = submittedSnapshot;
-      // 只有"当前值与已提交值一致"才清 dirty。在途编辑必须保留未保存标记，
-      // 否则用户看不到脏提示、也不会再点一次保存（suppressDirty 窗口内被抑制的
-      // watcher 不会补跑，故此处必须自己算一次）。
-      dirty.value = JSON.stringify(config) !== submittedSnapshot;
-    } finally {
-      suppressDirty = false;
-    }
+    // 仅确认本次提交的字段；在途编辑保留为草稿。
+    dirty.value = JSON.stringify(config) !== savedSnapshot;
     frontendLogger.info("config", "配置保存成功");
   } catch (error) {
     // G19：被 saveAbort.abort() 顶替的旧保存请求属预期取消（client.ts 已把
@@ -343,13 +350,7 @@ async function saveConfig(force = false): Promise<void> {
 async function fetchLogLevels(): Promise<void> {
   try {
     const data = await configApi.fetchLogLevels();
-    // 读取的是服务端已保存值：抑制 dirty 并在无未保存编辑时同步快照
-    const wasDirty = dirty.value;
-    suppressDirty = true;
-    config.logging.level = data.level;
-    await nextTick();
-    if (!wasDirty) savedSnapshot = JSON.stringify(config);
-    suppressDirty = false;
+    applySavedField("logging", "level", data.level);
   } catch (error) {
     frontendLogger.warn("config", "获取日志级别配置失败", error);
   }
@@ -359,13 +360,7 @@ async function fetchLogLevels(): Promise<void> {
 async function setLogLevel(level: string): Promise<void> {
   try {
     const data = await configApi.setLogLevel(level);
-    // 日志级别走独立 API 即时保存，不算表单未保存变更
-    const wasDirty = dirty.value;
-    suppressDirty = true;
-    config.logging.level = level;
-    await nextTick();
-    if (!wasDirty) savedSnapshot = JSON.stringify(config);
-    suppressDirty = false;
+    applySavedField("logging", "level", level);
     frontendLogger.setLevel(level);
     frontendLogger.info("config", `日志级别已设置: ${level}`);
     toastOnly(true, data?.message || "日志级别已设置");
@@ -407,18 +402,15 @@ async function toggleAutostart(enable: boolean): Promise<void> {
 const pureModeFetchGuard = createFetchGuard(5000);
 /** 拉取纯净模式开关状态（带 5s 守卫，init 与设置页 mount 双触发不重复请求） */
 async function fetchPureMode(force = false): Promise<void> {
-  if (!pureModeFetchGuard.shouldFetch(force)) return;
+  if (pureModeLoading.value || !pureModeFetchGuard.shouldFetch(force)) return;
+  const writeEpoch = pureModeWriteEpoch;
   try {
     const data = await pureModeApi.fetch();
+    if (writeEpoch !== pureModeWriteEpoch) return;
     pureMode.value = data.enabled;
     // 与 togglePureMode 同理：拉取到的后端权威值必须同步进表单模型，
     // 否则表单里的旧值仍会在下次保存时把它覆盖回去
-    const wasDirty = dirty.value;
-    suppressDirty = true;
-    config.browser.pure_mode = data.enabled;
-    await nextTick();
-    if (!wasDirty) savedSnapshot = JSON.stringify(config);
-    suppressDirty = false;
+    applySavedField("browser", "pure_mode", data.enabled);
     pureModeFetchGuard.markSuccess();
   } catch (error) {
     frontendLogger.debug("config", "获取纯净模式失败，保持默认", error);
@@ -428,6 +420,7 @@ async function fetchPureMode(force = false): Promise<void> {
 /** 切换纯净模式；失败时回滚本地开关，保证 UI 与后端状态一致 */
 async function togglePureMode(): Promise<void> {
   if (pureModeLoading.value) return;
+  pureModeWriteEpoch++;
   pureModeLoading.value = true;
   try {
     const data = await pureModeApi.toggle();
@@ -436,14 +429,7 @@ async function togglePureMode(): Promise<void> {
     // 该开关的后端权威源就是 config.browser.pure_mode（/api/pure-mode 直接改它），
     // 因此必须同步表单模型：saveConfig 的载荷携带整个 config.browser，若不回写，
     // 任何一次普通保存都会用旧值把刚关掉的开关静默翻回（服务端 json_merge 递归覆盖）。
-    // 与 setLogLevel 同款处理：抑制 dirty 比对，且仅在无未保存编辑时刷新快照，
-    // 避免把用户其他未保存改动误判为已保存。
-    const wasDirty = dirty.value;
-    suppressDirty = true;
-    config.browser.pure_mode = enabled;
-    await nextTick();
-    if (!wasDirty) savedSnapshot = JSON.stringify(config);
-    suppressDirty = false;
+    applySavedField("browser", "pure_mode", enabled);
     frontendLogger.info("config", `纯净模式已${enabled ? "开启" : "关闭"}`);
     toastOnly(true, `纯净模式已${enabled ? "开启" : "关闭"}`);
   } catch (error) {
@@ -465,6 +451,7 @@ export function useConfig() {
     pureMode,
     pureModeLoading,
     fetchConfig,
+    discardConfigDraft,
     saveConfig,
     fetchLogLevels,
     setLogLevel,

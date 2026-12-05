@@ -12,8 +12,7 @@
  * 定位改由 floating-ui 按触发器计算（portal 出表格，横向滚动时菜单跟随触发器，
  * 窄屏自动翻转避让），`.tsk-menu` 里旧的绝对定位三行已随之删除。
  *
- * 菜单项见 AppDropdownMenuItem：以 button 渲染以命中现有 `.tsk-menu button`
- * 样式，选中后菜单自动关闭，宿主不再手写 closeRowMenu。
+ * 菜单项见 AppDropdownMenuItem，选中后菜单自动关闭。
  */
 import { DropdownMenuContent, DropdownMenuPortal, DropdownMenuRoot, DropdownMenuTrigger } from "reka-ui";
 
@@ -27,15 +26,20 @@ withDefaults(
     align?: "start" | "center" | "end";
     /** Content 附加类；默认样式即 .tsk-menu，换皮时从这里覆盖 */
     contentClass?: string;
+    /** 导航菜单可允许直接点击其他页面入口。 */
+    modal?: boolean;
   }>(),
-  { side: "bottom", sideOffset: 6, align: "end", contentClass: "" },
+  { side: "bottom", sideOffset: 6, align: "end", contentClass: "", modal: true },
 );
 
-const emit = defineEmits<{ "update:open": [value: boolean] }>();
+const emit = defineEmits<{
+  "update:open": [value: boolean];
+  "close-auto-focus": [event: Event];
+}>();
 </script>
 
 <template>
-  <DropdownMenuRoot :modal="true" @update:open="emit('update:open', $event)">
+  <DropdownMenuRoot :modal="modal" @update:open="emit('update:open', $event)">
     <DropdownMenuTrigger as-child>
       <slot name="trigger" />
     </DropdownMenuTrigger>
@@ -46,6 +50,7 @@ const emit = defineEmits<{ "update:open": [value: boolean] }>();
         :side-offset="sideOffset"
         class="tsk-menu"
         :class="contentClass"
+        @close-auto-focus="emit('close-auto-focus', $event)"
       >
         <slot />
       </DropdownMenuContent>

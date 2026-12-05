@@ -117,7 +117,7 @@ pub struct SchedulerService {
     task_cancel: CancellationToken,
     /// 定时任务文件写入串行锁：`save_task` 与 `update_last_run` 均为读-改-写，
     /// 无锁并发会导致 cron/last_run 互相覆盖
-    file_mutex: tokio::sync::Mutex<()>,
+    file_mutex: Arc<tokio::sync::Mutex<()>>,
     /// login_once 模式标记：单次登录模式登录即退，启动触发的执行轮在延迟到期后
     /// 检查此标记并放弃执行（否则任务会被关闭取消半途而废）。由 Launcher 在
     /// 模式分发前设置；调度器自身无法从配置可靠区分 CLI 注入的 login_once。
@@ -172,7 +172,7 @@ impl SchedulerService {
             running_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
             task_tracker: TaskTracker::new(),
             task_cancel: CancellationToken::new(),
-            file_mutex: tokio::sync::Mutex::new(()),
+            file_mutex: Arc::new(tokio::sync::Mutex::new(())),
             login_once: std::sync::atomic::AtomicBool::new(false),
             state: std::sync::Mutex::new(SchedulerState {
                 tasks: Vec::new(),
@@ -243,6 +243,61 @@ impl SchedulerService {
             .unwrap_or_else(|e| e.into_inner())
             .tasks
             .clone()
+    }
+
+    /// 列出定时任务在控制台中的顺序，未排过的任务按 ID 补在末尾。
+    pub async fn list_tasks_for_display(&self) -> Vec<ScheduledTask> {
+        let path = self.scheduled_dir.join(".order.json");
+        let display_order = match tokio::fs::read(&path).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                tracing::debug!(%error, "定时任务排序无法解析，按 ID 展示");
+                Vec::<String>::new()
+            }),
+            Err(error) => {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(%error, "定时任务排序无法读取，按 ID 展示");
+                }
+                Vec::new()
+            }
+        };
+        let positions: std::collections::HashMap<_, _> = display_order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        let mut tasks = self.list_tasks();
+        tasks.sort_unstable_by(|first, second| {
+            let first_position = positions
+                .get(first.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let second_position = positions
+                .get(second.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            first_position
+                .cmp(&second_position)
+                .then_with(|| first.id.cmp(&second.id))
+        });
+        tasks
+    }
+
+    /// 保存控制台显示顺序，调度器的触发和执行仍由任务配置决定。
+    pub async fn save_display_order(&self, ids: Vec<String>) -> Result<(), SchedulerError> {
+        if let Some(invalid) = ids.iter().find(|id| !ScheduledTask::is_valid_id(id)) {
+            return Err(SchedulerError::InvalidTaskId(invalid.clone()));
+        }
+        let guard = self.file_mutex.clone().lock_owned().await;
+        let mut known_ids: std::collections::HashSet<_> =
+            self.list_tasks().into_iter().map(|task| task.id).collect();
+        let ordered: Vec<_> = ids.into_iter().filter(|id| known_ids.remove(id)).collect();
+        let path = self.scheduled_dir.join(".order.json");
+        // 请求中断时锁跟随写盘任务，避免较早的写入在后续排序请求之后落盘。
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            self::task::atomic_write_json(&path, &ordered)
+        })
+        .await?
     }
 
     /// 返回目标任务的类型（`browser`/`script`），供展示层补充类型标签。
@@ -685,8 +740,10 @@ pub(crate) fn clamp_scheduled_timeout(task: &mut ScheduledTask, type_name: &str)
 /// `state.container`，测试可注入内存实现（见 `web/routes/scheduler.rs` 模块测试）。
 #[async_trait::async_trait]
 pub trait SchedulerApi: Send + Sync {
-    /// 返回内存缓存中的任务列表副本。
-    fn list_tasks(&self) -> Vec<ScheduledTask>;
+    /// 返回控制台使用的定时任务列表顺序。
+    async fn list_tasks_for_display(&self) -> Vec<ScheduledTask>;
+    /// 保存定时任务的控制台显示顺序。
+    async fn save_display_order(&self, ids: Vec<String>) -> Result<(), SchedulerError>;
     /// 查询单个任务。
     fn get_task(&self, id: &str) -> Option<ScheduledTask>;
     /// 返回目标任务的类型（`browser`/`script`）。
@@ -710,8 +767,12 @@ pub trait SchedulerApi: Send + Sync {
 
 #[async_trait::async_trait]
 impl SchedulerApi for SchedulerService {
-    fn list_tasks(&self) -> Vec<ScheduledTask> {
-        SchedulerService::list_tasks(self)
+    async fn list_tasks_for_display(&self) -> Vec<ScheduledTask> {
+        SchedulerService::list_tasks_for_display(self).await
+    }
+
+    async fn save_display_order(&self, ids: Vec<String>) -> Result<(), SchedulerError> {
+        SchedulerService::save_display_order(self, ids).await
     }
 
     fn get_task(&self, id: &str) -> Option<ScheduledTask> {
@@ -852,6 +913,35 @@ mod tests {
             SchedulerService::new(config, tasks, executor, status, reload_rx, events.clone())
                 .unwrap();
         (service, events, tmp)
+    }
+
+    /// 列表排序独立落盘，新任务仍可见，内存中的执行顺序不变。
+    #[tokio::test]
+    async fn display_order_persists_without_reordering_scheduler_state() {
+        let (service, _tmp) = make_test_service().await;
+        let task = |id: &str| ScheduledTask::new(id.into(), "0 8 * * *".into(), "x".into());
+        service.update_state(|state| state.tasks.extend([task("a"), task("b")]));
+        service
+            .save_display_order(vec!["b".into(), "missing".into(), "b".into(), "a".into()])
+            .await
+            .unwrap();
+        service.update_state(|state| state.tasks.push(task("new")));
+        let ids =
+            |tasks: Vec<ScheduledTask>| tasks.into_iter().map(|task| task.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(service.list_tasks_for_display().await),
+            ["b", "a", "new"]
+        );
+        assert_eq!(ids(service.list_tasks()), ["a", "b", "new"]);
+        let stored = tokio::fs::read(service.scheduled_dir.join(".order.json"))
+            .await
+            .unwrap();
+        let order: Vec<String> = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(order, ["b", "a"]);
+        assert!(matches!(
+            service.save_display_order(vec!["../bad".into()]).await,
+            Err(SchedulerError::InvalidTaskId(_))
+        ));
     }
 
     /// A2 回归：`get_task` 与同文件其余方法同口径——锁中毒时恢复读取内存缓存，

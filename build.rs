@@ -1,4 +1,4 @@
-//! 嵌入 Windows 程序版本资源、发布清单签名公钥（可选），并为 MSVC 助手启用现代公共控件。
+//! 构建平台原生组件、嵌入程序资源与可选的发布清单签名公钥。
 
 use base64::Engine as _;
 
@@ -7,6 +7,10 @@ fn main() {
     println!("cargo:rerun-if-changed=resources/icons/app.ico");
     println!("cargo:rerun-if-changed=Cargo.toml");
     embed_manifest_pubkey();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_macos_wifi();
+        build_macos_notification();
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // 字符串版本保留预发布标识，不能只依赖固定资源中的四段数字。
         // 版本资源按包级编译、随链接进入主程序与 helper 两个二进制，
@@ -38,6 +42,84 @@ fn main() {
             "cargo:rustc-link-arg-bin=campus-auth-helper=/MANIFESTINPUT:{}",
             manifest.display()
         );
+    }
+}
+
+/// 构建并签名便携版的原生通知助手，由主程序嵌入、按需解包。
+fn build_macos_notification() {
+    use std::{fs, path::PathBuf, process::Command};
+
+    const SOURCE: &str = "src/notification/macos_notification.m";
+    const PLIST: &str = "resources/macos/NotificationInfo.plist";
+    const ICON: &str = "resources/macos/CampusAuth.icns";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    println!("cargo:rerun-if-changed={PLIST}");
+    println!("cargo:rerun-if-changed={ICON}");
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo 未提供 OUT_DIR"));
+    let executable = out.join("campus-auth-notification");
+    let status = cc::Build::new()
+        .debug(false)
+        .get_compiler()
+        .to_command()
+        .args([
+            "-fobjc-arc",
+            "-framework",
+            "AppKit",
+            "-framework",
+            "CoreServices",
+            "-framework",
+            "UserNotifications",
+        ])
+        .arg(SOURCE)
+        .arg("-o")
+        .arg(&executable)
+        .status()
+        .expect("执行 macOS 通知助手编译器失败");
+    assert!(status.success(), "编译 macOS 通知助手失败");
+
+    let bundle = out.join("CampusAuthNotification.app");
+    if bundle.exists() {
+        fs::remove_dir_all(&bundle).expect("清理构建产物中的 macOS 通知助手失败");
+    }
+    let contents = bundle.join("Contents");
+    fs::create_dir_all(contents.join("MacOS")).expect("创建 macOS 通知助手目录失败");
+    fs::copy(PLIST, contents.join("Info.plist")).expect("复制 macOS 通知助手清单失败");
+    fs::copy(executable, contents.join("MacOS/campus-auth-notification"))
+        .expect("复制 macOS 通知助手失败");
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&resources).expect("创建 macOS 通知助手资源目录失败");
+    fs::copy(ICON, resources.join("CampusAuth.icns")).expect("复制 macOS 通知助手图标失败");
+
+    let status = Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-", "--timestamp=none"])
+        .arg(&bundle)
+        .status()
+        .expect("运行 macOS 通知助手签名命令失败");
+    assert!(status.success(), "签名 macOS 通知助手失败");
+}
+
+/// 编入原生 Wi-Fi 探测，以及便携二进制请求定位授权所需的用途说明。
+fn build_macos_wifi() {
+    let plist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/macos/Info.plist");
+    println!("cargo:rerun-if-changed={}", plist.display());
+    println!("cargo:rerun-if-changed=src/network/macos_wifi.m");
+    cc::Build::new()
+        .file("src/network/macos_wifi.m")
+        .flag("-fobjc-arc")
+        .compile("campus_macos_wifi");
+    for framework in ["AppKit", "CoreLocation", "CoreWLAN"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    // -Xlinker 分隔参数，便携构建位于含空格的路径时也可正常链接。
+    for arg in [
+        "-sectcreate",
+        "__TEXT",
+        "__info_plist",
+        plist.to_str().expect("定位用途文件路径必须是 UTF-8"),
+    ] {
+        println!("cargo:rustc-link-arg-bin=campus-auth=-Xlinker");
+        println!("cargo:rustc-link-arg-bin=campus-auth={arg}");
     }
 }
 

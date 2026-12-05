@@ -235,6 +235,8 @@ pub struct ConfigSessionOwner {
     /// 「未录制会话的非 discard 结算」——那会以空数组覆盖方案既有录制
     /// （自由浏览模式打开的会话没有录制内容可落盘）
     pub record: bool,
+    /// 是否只录制浏览器设置中的一次登录点击。
+    pub click_only: bool,
 }
 
 /// 配置会话归属注册表（单活跃会话，`Mutex` 保护）
@@ -261,6 +263,17 @@ impl ConfigSessionRegistry {
     /// 取走当前归属（stop 结算后清空；此后 stop 一律按「无活跃配置会话」拒绝）
     pub fn take(&self) -> Option<ConfigSessionOwner> {
         self.0.lock().unwrap_or_else(recover_lock).take()
+    }
+
+    /// 只清除本次结算的归属，防止迟到的回包清掉随后打开的新会话。
+    pub fn clear_if_current(&self, session_id: &str) {
+        let mut owner = self.0.lock().unwrap_or_else(recover_lock);
+        if owner
+            .as_ref()
+            .is_some_and(|current| current.session_id == session_id)
+        {
+            *owner = None;
+        }
     }
 }
 
@@ -557,6 +570,7 @@ mod tests {
             session_id: "abc".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         };
         reg.set(owner.clone());
         assert_eq!(reg.peek(), Some(owner.clone()), "peek 不应取走记录");
@@ -572,13 +586,19 @@ mod tests {
             session_id: "old".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         let newer = ConfigSessionOwner {
             session_id: "new".into(),
             profile_id: "lab".into(),
             record: false,
+            click_only: false,
         };
         reg.set(newer.clone());
-        assert_eq!(reg.peek(), Some(newer), "set 应覆盖旧记录");
+        assert_eq!(reg.peek(), Some(newer.clone()), "set 应覆盖旧记录");
+        reg.clear_if_current("old");
+        assert_eq!(reg.peek(), Some(newer), "迟到的结算不得清除新归属");
+        reg.clear_if_current("new");
+        assert_eq!(reg.peek(), None);
     }
 }

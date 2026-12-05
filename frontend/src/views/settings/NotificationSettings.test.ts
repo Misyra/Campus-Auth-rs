@@ -277,6 +277,45 @@ describe("NotificationChannelsPanel 测试发送三分支", () => {
     expect(result?.textContent).toContain("测试消息已发送");
   });
 
+  it("编辑通道后，上一份配置的测试成功提示立即撤下", async () => {
+    const notification = seedNotification({
+      channels: [
+        { type: "webhook", id: "ch-1", name: "测试通道", enabled: true, url: "https://example.test/old", headers: [], body_template: "", timeout_seconds: 3 },
+      ],
+    });
+    stubFetch(async () => jsonResponse({ data: { results: [{ success: true }] } }));
+    mount(NotificationChannelsPanel);
+    clickTest(channelCards()[0]);
+    await settle();
+    expect(document.querySelector(".notif-test-result--ok")).not.toBeNull();
+
+    const channel = notification.channels[0];
+    if (channel.type !== "webhook") throw new Error("测试通道类型异常");
+    channel.url = "https://example.test/new";
+    await flush();
+    expect(document.querySelector(".notif-test-result--ok")).toBeNull();
+  });
+
+  it("切换通道类型后在途测试回执不会冒充新通道的结果", async () => {
+    seedNotification({
+      channels: [
+        { type: "webhook", id: "ch-1", name: "测试通道", enabled: true, url: "https://example.test/hook", headers: [], body_template: "", timeout_seconds: 3 },
+      ],
+    });
+    let release!: (response: Response) => void;
+    const gate = new Promise<Response>((resolve) => { release = resolve; });
+    stubFetch(async () => gate);
+    mount(NotificationChannelsPanel);
+    clickTest(channelCards()[0]);
+    await flush();
+    await switchChannelType(channelCards()[0], "系统通知");
+    await flush();
+    release(jsonResponse({ data: { results: [{ success: true }] } }));
+    await settle();
+    expect(document.querySelector(".notif-test-result")).toBeNull();
+    expect(findButton("测试发送", channelCards()[0])?.disabled).toBe(false);
+  });
+
   it("通道失败分支：回执 success=false 就地显示脱敏错误摘要", async () => {
     seedNotification({
       channels: [

@@ -62,10 +62,18 @@
   min-width: 90px;
 }
 
+.log-search-controls {
+  display: flex;
+  align-items: center;
+  flex: 1 1 164px;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
 /* 日志工具栏搜索框：高度与同行 compact select 对齐（行内过滤器场景） */
 .log-toolbar .log-search {
   flex: 1;
-  min-width: 120px;
+  min-width: 0;
   padding: 5px var(--space-sm);
   background: var(--bg-primary);
   border: 1px solid var(--border);
@@ -74,6 +82,8 @@
   font-size: var(--text-sm);
   font-family: var(--font-mono);
 }
+
+.log-clear-filters { flex: none; white-space: nowrap; }
 
 .log-toolbar .log-search:focus-visible {
   outline: none;

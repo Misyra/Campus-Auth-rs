@@ -23,7 +23,10 @@ pub struct StatusManager {
 impl StatusManager {
     /// 构造 watch channel + 保活 rx + 默认快照
     pub fn new() -> Self {
-        let snapshot = StatusSnapshot::default();
+        let snapshot = StatusSnapshot {
+            runtime_id: uuid::Uuid::new_v4().to_string(),
+            ..StatusSnapshot::default()
+        };
         let (watch_tx, keepalive_rx) = watch::channel(snapshot);
         Self {
             watch_tx,
@@ -79,6 +82,9 @@ mod tests {
     #[tokio::test]
     async fn merge_increments_snapshot_version_monotonically() {
         let mgr = StatusManager::new();
+        let runtime_id = mgr.borrow().runtime_id;
+        assert!(!runtime_id.is_empty());
+        assert_ne!(runtime_id, StatusManager::new().borrow().runtime_id);
         assert_eq!(mgr.borrow().snapshot_version, 0);
         let mut rx = mgr.subscribe();
 
@@ -90,6 +96,7 @@ mod tests {
         mgr.merge(PartialSnapshot::ActiveProfile { id: "dorm".into() });
         rx.changed().await.unwrap();
         assert_eq!(rx.borrow().snapshot_version, 2);
+        assert_eq!(rx.borrow().runtime_id, runtime_id);
         assert_eq!(rx.borrow().active_profile, "dorm");
     }
 

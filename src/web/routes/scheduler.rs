@@ -102,7 +102,7 @@ pub struct SchedulerToggleData {
     pub enabled: bool,
 }
 
-/// GET /api/scheduler/jobs — 列出全部定时任务
+/// GET /api/scheduler/jobs — 按控制台显示顺序列出全部定时任务
 ///
 /// 返回时补充 `task_type` 展示字段（由 target 关联的任务类型推导），
 /// 以及 `schedule_invalid`（cron 表达式解析失败、enabled 却永不触发的标记）。
@@ -118,7 +118,7 @@ pub struct SchedulerToggleData {
 pub async fn list_jobs(
     State(scheduler): State<Arc<dyn SchedulerApi>>,
 ) -> Result<Json<Value>, ApiError> {
-    let jobs = scheduler.list_tasks();
+    let jobs = scheduler.list_tasks_for_display().await;
     let mut result = Vec::with_capacity(jobs.len());
     for job in jobs {
         let mut v = serde_json::to_value(&job)?;
@@ -140,6 +140,34 @@ pub async fn list_jobs(
         result.push(v);
     }
     Ok(data(result))
+}
+
+/// 定时任务列表的显示顺序。
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SchedulerOrderBody {
+    /// 按显示顺序排列的定时任务 ID。
+    pub order: Vec<String>,
+}
+
+/// 保存定时任务的显示顺序。
+#[utoipa::path(
+    put,
+    path = "/api/scheduler/order",
+    operation_id = "put_api_scheduler_order",
+    tag = "scheduler",
+    request_body = SchedulerOrderBody,
+    responses(
+        (status = 200, description = "定时任务排序已保存", body = DataEnvelope<String>),
+        (status = 400, description = "任务 ID 无效", body = ErrorResponse),
+        (status = 500, description = "排序文件写入失败", body = ErrorResponse),
+    )
+)]
+pub async fn save_display_order(
+    State(scheduler): State<Arc<dyn SchedulerApi>>,
+    Json(body): Json<SchedulerOrderBody>,
+) -> Result<Json<Value>, ApiError> {
+    scheduler.save_display_order(body.order).await?;
+    Ok(data(Value::String("ok".into())))
 }
 
 /// POST /api/scheduler/jobs 请求体：新建定时任务（cron 表达式 + 目标任务 target_id）
@@ -434,8 +462,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SchedulerApi for MockScheduler {
-        fn list_tasks(&self) -> Vec<ScheduledTask> {
+        async fn list_tasks_for_display(&self) -> Vec<ScheduledTask> {
             self.0.lock().unwrap().tasks.clone()
+        }
+
+        async fn save_display_order(&self, ids: Vec<String>) -> Result<(), SchedulerError> {
+            if let Some(id) = ids.iter().find(|id| !ScheduledTask::is_valid_id(id)) {
+                return Err(SchedulerError::InvalidTaskId(id.clone()));
+            }
+            self.0.lock().unwrap().tasks.sort_by_key(|task| {
+                ids.iter()
+                    .position(|id| id == &task.id)
+                    .unwrap_or(usize::MAX)
+            });
+            Ok(())
         }
 
         fn get_task(&self, id: &str) -> Option<ScheduledTask> {

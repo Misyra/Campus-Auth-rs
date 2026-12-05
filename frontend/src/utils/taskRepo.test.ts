@@ -67,7 +67,7 @@ describe("任务仓库坐标", () => {
 
 describe("视图中的任务类入口", () => {
   const panel = readFileSync(
-    resolve(__dirname, "../views/tasks/BrowserTasksPanel.vue"),
+    resolve(__dirname, "../views/tasks/TaskLoginTools.vue"),
     "utf-8",
   );
   const envPage = readFileSync(

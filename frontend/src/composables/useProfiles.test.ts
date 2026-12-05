@@ -9,12 +9,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // `vi.mock` 工厂会被提升到 import 之前，故桩函数必须经 `vi.hoisted` 先建出来，
 // 否则工厂里读到的还是未初始化的 `const`（TDZ 报错）
-const { getMock, listMock, toastMock, saveMock, createMock } = vi.hoisted(() => ({
+const { getMock, listMock, toastMock, saveMock, createMock, detectMock } = vi.hoisted(() => ({
   getMock: vi.fn(),
   listMock: vi.fn(),
   toastMock: vi.fn(),
   saveMock: vi.fn(),
   createMock: vi.fn(),
+  detectMock: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -25,7 +26,7 @@ vi.mock("../api", () => ({
     create: (id: string, payload: unknown) => createMock(id, payload),
     delete: vi.fn(),
     setActive: vi.fn(),
-    detect: vi.fn(),
+    detect: (requestWifiAccess: boolean, signal?: AbortSignal) => detectMock(requestWifiAccess, signal),
     toggleAutoSwitch: vi.fn(),
     export: vi.fn(),
     import: vi.fn(),
@@ -68,9 +69,117 @@ function summary(id: string, name: string) {
 beforeEach(() => {
   getMock.mockReset();
   listMock.mockReset();
+  detectMock.mockReset();
   p.editingProfile.value = null;
   p.profiles.value = {};
   p.activeProfileId.value = "default";
+  p.profilesLoaded.value = false;
+  p.profilesLoadFailed.value = false;
+});
+
+describe("编辑方案的请求归属", () => {
+  it("快速切换时迟到的详情不会替换已打开的方案", async () => {
+    const first = summary("first", "方案一");
+    const second = summary("second", "方案二");
+    p.profiles.value = { first, second };
+    let resolveFirst!: () => void;
+    let markRequested!: () => void;
+    const started = new Promise<void>((resolve) => { markRequested = resolve; });
+    getMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveFirst = () => resolve({ settings: first, has_password: true });
+      markRequested();
+    }));
+    const older = p.showProfileEditor("first");
+    await started;
+    getMock.mockResolvedValueOnce({ settings: second, has_password: false });
+    expect(await p.showProfileEditor("second")).toBe(true);
+    resolveFirst();
+    expect(await older).toBe(false);
+    expect(p.editingProfile.value?.id).toBe("second");
+    expect(p.editorHasPassword.value).toBe(false);
+  });
+
+  it("切换方案后忽略上一份草稿的检测，当前方案仍能检测", async () => {
+    const first = summary("first", "方案一");
+    const second = summary("second", "方案二");
+    p.profiles.value = { first, second };
+    getMock
+      .mockResolvedValueOnce({ settings: first, has_password: false })
+      .mockResolvedValueOnce({ settings: second, has_password: false });
+    await p.showProfileEditor("first");
+
+    let resolveOld!: () => void;
+    detectMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveOld = () => resolve({ gateway_ip: "192.0.2.1", ssid: "Campus-A" });
+    }));
+    const older = p.detectNetworkForEditor();
+    await p.showProfileEditor("second");
+    expect((detectMock.mock.calls[0][1] as AbortSignal).aborted).toBe(true);
+
+    const matching = { gateway_ip: "192.0.2.2", ssid: "Campus-B" };
+    detectMock.mockResolvedValueOnce(matching);
+    await p.detectNetworkForEditor();
+    resolveOld();
+    await older;
+    expect(p.editorDetectResult.value).toEqual(matching);
+    expect(p.editingProfile.value?.id).toBe("second");
+  });
+
+  it("检测失败和成功但无网络信息分别可判定，重试保留已有匹配条件", async () => {
+    const profile = { ...summary("default", "默认网络"), gateway_ip: "192.0.2.1", wifi_ssid: "Campus-A" };
+    p.profiles.value = { default: profile };
+    getMock.mockResolvedValueOnce({ settings: profile, has_password: false });
+    await p.showProfileEditor("default");
+
+    detectMock.mockRejectedValueOnce(new Error("检测服务不可用"));
+    await p.detectNetworkForEditor();
+    expect(p.editorDetectResult.value).toBe("failed");
+
+    const noNetwork = { gateway_ip: null, ssid: null };
+    detectMock.mockResolvedValueOnce(noNetwork);
+    await p.detectNetworkForEditor();
+    expect(p.editorDetectResult.value).toEqual(noNetwork);
+    expect(p.editingProfile.value).toMatchObject({ gateway_ip: "192.0.2.1", wifi_ssid: "Campus-A" });
+  });
+});
+
+describe("方案列表加载", () => {
+  it("首次失败与成功返回的空列表分别可判定", async () => {
+    listMock.mockRejectedValueOnce(new Error("服务不可用"));
+    await p.fetchProfiles(true);
+    expect(p.profilesLoaded.value).toBe(false);
+    expect(p.profilesLoadFailed.value).toBe(true);
+    expect(p.profilesLoading.value).toBe(false);
+
+    listMock.mockResolvedValueOnce({ profiles: {}, active_profile: "", auto_switch: false });
+    await p.fetchProfiles(true);
+    expect(p.profilesLoaded.value).toBe(true);
+    expect(p.profilesLoadFailed.value).toBe(false);
+    expect(p.profiles.value).toEqual({});
+  });
+
+  it("刷新失败保留已有方案，过期响应不能覆盖随后成功的重试", async () => {
+    const original = { default: summary("default", "原方案") };
+    const updated = { default: summary("default", "重试后的方案") };
+    listMock.mockResolvedValueOnce({ profiles: original, active_profile: "default", auto_switch: false });
+    await p.fetchProfiles(true);
+    listMock.mockRejectedValueOnce(new Error("刷新失败"));
+    await p.fetchProfiles(true);
+    expect(p.profiles.value).toEqual(original);
+    expect(p.profilesLoadFailed.value).toBe(true);
+
+    let releaseOld!: () => void;
+    listMock.mockImplementationOnce(() => new Promise((resolve) => {
+      releaseOld = () => resolve({ profiles: original, active_profile: "default", auto_switch: false });
+    }));
+    const oldRequest = p.fetchProfiles(true);
+    listMock.mockResolvedValueOnce({ profiles: updated, active_profile: "default", auto_switch: false });
+    await p.fetchProfiles(true);
+    releaseOld();
+    await oldRequest;
+    expect(p.profiles.value).toEqual(updated);
+    expect(p.profilesLoadFailed.value).toBe(false);
+  });
 });
 
 describe("openActiveProfileForEdit", () => {

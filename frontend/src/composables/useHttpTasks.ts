@@ -149,9 +149,10 @@ const autosave = createAutosaveController<HttpTaskDraft>({
 });
 
 /** 关闭编辑器：在途 debounce 立即落盘（「退出即生效」承诺） */
-async function closeHttpTaskEditor(): Promise<void> {
-  await autosave.flush("close");
+async function closeHttpTaskEditor(): Promise<boolean> {
+  if (!await autosave.flush("close")) return false;
   clearHttpTaskDraft();
+  return true;
 }
 
 /** 清空编辑器状态（删除 / 放弃新建等场景）；草稿由控制器一并关掉 */
@@ -160,12 +161,13 @@ function clearHttpTaskDraft(): void {
 }
 
 /** 打开指定HTTP 登录任务的编辑器（先取详情再转草稿）。 */
-async function showHttpTaskEditor(taskId: string): Promise<void> {
+async function showHttpTaskEditor(taskId: string, signal?: AbortSignal): Promise<void> {
   // 换编辑对象：上一份草稿在途的改动先补发（不 await——打开必须立刻发生；那一发
   // 以 detached 方式落盘，不会回头改这份新草稿的指纹）
   void autosave.flush("switch");
   try {
-    const data = await tasksApi.get(taskId);
+    const data = await tasksApi.get(taskId, signal);
+    if (signal?.aborted) return;
     const config = (data?.config ?? {}) as unknown as TaskConfigAsHttp;
     const taskType = data?.summary?.task_type || config.type || "";
     if (taskType && taskType !== "http") {
@@ -181,6 +183,7 @@ async function showHttpTaskEditor(taskId: string): Promise<void> {
     // 刚载入的草稿就是磁盘现状：基线对上了，用户不动它就不会发请求
     autosave.markBaseline(draft);
   } catch (error) {
+    if (signal?.aborted) return;
     frontendLogger.error("http-task", "加载HTTP 登录任务失败: " + taskId, error);
     toastOnly(false, extractApiError(error, "加载HTTP 登录任务失败"));
   }
@@ -249,7 +252,7 @@ async function deleteHttpTask(taskId: string): Promise<void> {
   }
 }
 
-async function duplicateHttpTask(taskId: string): Promise<void> {
+async function duplicateHttpTask(taskId: string): Promise<string | undefined> {
   // A11：busy 守卫，避免连点生成重复副本
   if (duplicatingIds.has(taskId)) return;
   duplicatingIds.add(taskId);
@@ -279,8 +282,8 @@ async function duplicateHttpTask(taskId: string): Promise<void> {
     payload.name = baseName + suffix;
     await tasksApi.save(newId, payload);
     await fetchHttpTasks(true);
-    await showHttpTaskEditor(newId);
     frontendLogger.info("http-task", `已复制HTTP 登录任务: ${taskId} → ${newId}`);
+    return newId;
   } catch (error) {
     frontendLogger.error("http-task", "复制HTTP 登录任务失败: " + taskId, error);
     toastOnly(false, extractApiError(error, "复制失败"));
@@ -379,6 +382,9 @@ export function useHttpTasks() {
     httpTaskDraft,
     isNewDraft,
     autosaveState: autosave.autosaveState,
+    autosaveDisplayState: autosave.displayState,
+    retrySave: autosave.retry,
+    hasUnsavedChanges: autosave.hasUnsavedChanges,
     draftGapsNow,
     duplicatingIds,
     exportingIds,

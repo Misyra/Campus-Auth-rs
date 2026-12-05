@@ -771,6 +771,7 @@ mod tests {
             session_id: "sess-p2-2".into(),
             profile_id: "dorm".into(),
             record: true,
+            click_only: false,
         });
         // 启动真实空闲计时器（等同 start 返回后 reset_session → start_idle_timer）
         {
@@ -826,6 +827,7 @@ mod tests {
             session_id: "sess-gone".into(),
             profile_id: "dorm".into(),
             record: false,
+            click_only: false,
         });
         handle_idle_timeout(&bridge).await;
         let inner = bridge.inner.lock().unwrap_or_else(|e| e.into_inner());

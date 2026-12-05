@@ -1,11 +1,18 @@
 #app-root {
+  --sidebar-compact-width: 64px;
+  --sidebar-width: 228px;
   display: flex;
   width: 100%;
   min-height: 100vh;
   min-height: 100dvh;
 }
 
+#app-root:has(> .sidebar--collapsed) {
+  --sidebar-width: var(--sidebar-compact-width);
+}
+
 .sidebar {
+  --sidebar-inline-padding: 12px;
   --accent-text: var(--sidebar-accent);
   --error: var(--navigation-error);
   --success: var(--navigation-success);
@@ -14,12 +21,12 @@
   --text-muted: var(--navigation-secondary, #555555); /* stylelint-disable-line color-no-hex -- 定义层回退色（--navigation-* 缺省兜底），同 base.css 定义层例外 */
   --bg-hover: var(--navigation-hover);
   color: var(--text-primary);
-  width: 228px;
+  width: var(--sidebar-width);
   background: var(--navigation-bg);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 24px 12px 16px;
+  padding: 24px var(--sidebar-inline-padding) 16px;
   position: fixed;
   height: 100vh;
   height: 100dvh;
@@ -28,6 +35,8 @@
 }
 
 .sidebar-header {
+  display: flex;
+  align-items: center;
   margin-bottom: 30px;
   padding: 0 8px;
 }
@@ -36,11 +45,13 @@
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
 }
 
 .logo-icon {
   width: 40px;
   height: 40px;
+  flex-shrink: 0;
 }
 
 .logo-copy {
@@ -54,6 +65,8 @@
   color: var(--text-muted);
   font-size: var(--text-xs);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .logo-text {
@@ -78,6 +91,7 @@
 }
 
 .sidebar-footer {
+  flex: none;
   padding-top: var(--space-md);
   border-top: 1px solid var(--border);
   display: flex;
@@ -87,7 +101,7 @@
 
 .main-content {
   flex: 1;
-  margin-left: 228px;
+  margin-left: var(--sidebar-width);
   display: flex;
   flex-direction: column;
   height: 100vh;

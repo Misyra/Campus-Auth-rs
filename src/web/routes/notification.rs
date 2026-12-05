@@ -164,12 +164,13 @@ pub async fn test_notification(
     }
 
     let message = template::MessageContent::test_message();
+    let base_path = config.base_path();
     let mut results = Vec::with_capacity(channels.len());
     for channel in &channels {
         // 测试发送：单次尝试、超时截断到 TEST_TIMEOUT_CAP_SECONDS（快速反馈）
         let timeout =
             Duration::from_secs(channel.timeout_seconds().min(TEST_TIMEOUT_CAP_SECONDS) as u64);
-        let outcome = sender::send_once(channel, &message, timeout).await;
+        let outcome = sender::send_once(channel, &message, timeout, &base_path, true).await;
         let (success, error) = match outcome {
             Ok(()) => (true, None),
             Err(err) => (false, Some(sender::sanitize_error_text(&err))),

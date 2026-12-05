@@ -9,8 +9,16 @@ import ToastNotification from "./components/common/ToastNotification.vue";
 import ConfirmDialog from "./components/common/ConfirmDialog.vue";
 import { defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import type { Ref } from "vue";
+import { useRoute } from "vue-router";
+import { useConfig } from "./composables/useConfig";
 import { useDebug } from "./composables/useDebug";
+import { useHttpTasks } from "./composables/useHttpTasks";
+import { useProfiles } from "./composables/useProfiles";
 import { useRepoImport } from "./composables/useRepoImport";
+import { useScheduledTasks } from "./composables/useScheduledTasks";
+import { useScripts } from "./composables/useScripts";
+import { useStatus } from "./composables/useStatus";
+import { useTasks } from "./composables/useTasks";
 import { useUpdateDialog } from "./composables/useUpdateDialog";
 import { useCommandPalette, installCommandPaletteHotkey } from "./composables/useCommandPalette";
 import AuthBootstrapGuide from "./components/AuthBootstrapGuide.vue";
@@ -30,6 +38,30 @@ const debug = useDebug();
 const updateDialog = useUpdateDialog();
 const repoImport = useRepoImport().repoImport;
 const palette = useCommandPalette();
+const route = useRoute();
+const { dirty: settingsDirty } = useConfig();
+const { isProfileDirty, profileSaving } = useProfiles();
+const { busy } = useStatus();
+const taskDrafts = [useTasks(), useHttpTasks(), useScripts(), useScheduledTasks()]
+  .map((editor) => editor.hasUnsavedChanges);
+
+function confirmBrowserLeave(event: BeforeUnloadEvent): void {
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+// 方案草稿和在途任务写入可跨应用内页面保留，从其他页面刷新或关闭时也需确认。
+watch(
+  () => profileSaving.value || isProfileDirty()
+    || taskDrafts.some((draft) => draft.value)
+    || (route.name === "settings" && (settingsDirty.value || busy.save)),
+  (hasPendingChanges, _, onCleanup) => {
+    if (!hasPendingChanges) return;
+    window.addEventListener("beforeunload", confirmBrowserLeave);
+    onCleanup(() => window.removeEventListener("beforeunload", confirmBrowserLeave));
+  },
+  { immediate: true },
+);
 
 // 模板中嵌套在普通对象里的 ref 不会自动解包，浮层开态先解构出来
 const { visible: debugPanelVisible } = debug;

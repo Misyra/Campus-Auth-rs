@@ -9,13 +9,22 @@
  * - 预览：步骤列表（转换产物，见 recordedTaskConverter，可单步删除）+ 名称/描述 + 保存。
  */
 import Modal from "@/components/common/Modal.vue";
-import CustomSelect from "@/components/common/CustomSelect.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
 import IconApp from "@/components/common/IconApp.vue";
+import {
+  SelectContent,
+  SelectItem,
+  SelectItemIndicator,
+  SelectItemText,
+  SelectPortal,
+  SelectRoot,
+  SelectTrigger,
+  SelectValue,
+  SelectViewport,
+} from "reka-ui";
 import { computed, ref, watch } from "vue";
 import { useTaskRecording } from "./useTaskRecording";
 import { useProfiles } from "@/composables/useProfiles";
-import type { SelectOption } from "@/components/common/CustomSelect.vue";
 import type { ProfileSummary } from "@/api/types";
 
 const {
@@ -61,7 +70,7 @@ function stepTypeLabel(type: string): string {
 }
 
 /** 方案下拉选项：id 为值、显示名（缺省回落 id）为标签，顺序与方案列表一致 */
-const profileOptions = computed<SelectOption[]>(() =>
+const profileOptions = computed(() =>
   (Object.values(profiles.value) as ProfileSummary[]).map((p) => ({
     value: p.id,
     label: String(p.name || "").trim() || p.id,
@@ -69,6 +78,8 @@ const profileOptions = computed<SelectOption[]>(() =>
 );
 
 const hasProfiles = computed(() => profileOptions.value.length > 0);
+const ending = computed(() => phase.value === "finishing" || phase.value === "discarding");
+const inRecording = computed(() => phase.value === "recording" || ending.value);
 const selectedProfileName = computed(
   () => profileOptions.value.find((o) => o.value === profileId.value)?.label ?? "",
 );
@@ -106,7 +117,7 @@ async function onSave(): Promise<void> {
     :open="open"
     title="录制新任务"
     size="lg"
-    :close-disabled="phase === 'finishing' || phase === 'saving'"
+    :close-disabled="ending || phase === 'saving'"
     @close="requestClose"
   >
     <!-- ==================== 选方案 ==================== -->
@@ -114,22 +125,47 @@ async function onSave(): Promise<void> {
       <p class="rec-hint">{{ SELECT_HINT }}</p>
       <div class="form-group">
         <label for="rec-profile-trigger">方案</label>
-        <CustomSelect
-          v-model="profileId"
-          trigger-id="rec-profile-trigger"
-          :options="profileOptions"
-          :disabled="phase !== 'select'"
-          aria-label="选择用于录制的方案"
-          placeholder="选择用于录制的方案"
-          data-testid="record-profile-select"
-        />
+        <SelectRoot v-model="profileId" :disabled="phase !== 'select' || !hasProfiles">
+          <SelectTrigger
+            id="rec-profile-trigger"
+            class="custom-select-trigger"
+            aria-label="选择用于录制的方案"
+            data-testid="record-profile-select"
+          >
+            <SelectValue class="custom-select-value" placeholder="选择用于录制的方案" />
+            <IconApp name="chevron-down" class="custom-select-arrow" />
+          </SelectTrigger>
+          <!-- 弹出层需要绕过可滚动的弹窗正文，才能完整展示并点选。 -->
+          <SelectPortal>
+            <SelectContent
+              class="custom-select-dropdown custom-select-dropdown--floating"
+              position="popper"
+              :side-offset="4"
+            >
+              <SelectViewport>
+                <SelectItem
+                  v-for="option in profileOptions"
+                  :key="option.value"
+                  :value="option.value"
+                  class="custom-select-option"
+                >
+                  <SelectItemText class="custom-select-option-label">{{ option.label }}</SelectItemText>
+                  <SelectItemIndicator as-child>
+                    <IconApp name="check" class="custom-select-option-check icon-sm" />
+                  </SelectItemIndicator>
+                </SelectItem>
+              </SelectViewport>
+            </SelectContent>
+          </SelectPortal>
+        </SelectRoot>
         <span v-if="!hasProfiles" class="hint">{{ EMPTY_PROFILE_HINT }}</span>
+        <span v-else class="hint">一次只能进行一个录制会话。</span>
       </div>
       <p v-if="errorMsg" class="rec-error" role="alert" data-testid="record-error">{{ errorMsg }}</p>
     </div>
 
     <!-- ==================== 录制中 ==================== -->
-    <div v-else-if="phase === 'recording' || phase === 'finishing'" class="rec-stage">
+    <div v-else-if="inRecording" class="rec-stage">
       <div class="rec-banner" role="status" data-testid="record-banner">
         <strong>录制进行中{{ selectedProfileName ? `：方案「${selectedProfileName}」` : "" }}</strong>
         <span>{{ RECORD_GUIDANCE }}</span>
@@ -153,13 +189,16 @@ async function onSave(): Promise<void> {
         <li v-for="(step, i) in steps" :key="step.id" class="rec-step">
           <span class="rec-step-index" aria-hidden="true">{{ i + 1 }}</span>
           <span class="badge badge--sm badge--info">{{ stepTypeLabel(step.type) }}</span>
-          <code v-if="step.selector" class="rec-step-code" :title="step.selector">{{ step.selector }}</code>
-          <code v-if="step.value" class="rec-step-code rec-step-value" :title="step.value">{{ step.value }}</code>
+          <div class="rec-step-details">
+            <code v-if="step.selector" class="rec-step-code">{{ step.selector }}</code>
+            <code v-if="step.value" class="rec-step-code rec-step-value">{{ step.value }}</code>
+          </div>
           <button
             type="button"
             class="rec-step-remove"
             :aria-label="`删除步骤 ${i + 1}`"
             data-testid="record-step-remove"
+            :disabled="phase === 'saving'"
             @click="removeStep(i)"
           >
             <IconApp name="trash" class="icon-sm" />
@@ -184,6 +223,7 @@ async function onSave(): Promise<void> {
           v-model="taskName"
           type="text"
           data-testid="record-name"
+          :disabled="phase === 'saving'"
           placeholder="录制任务"
         />
       </div>
@@ -194,6 +234,7 @@ async function onSave(): Promise<void> {
           v-model="taskDescription"
           type="text"
           data-testid="record-desc"
+          :disabled="phase === 'saving'"
           placeholder="任务描述（可选）"
         />
       </div>
@@ -203,8 +244,6 @@ async function onSave(): Promise<void> {
     <template #footer>
       <!-- 选方案：开始录制（须已选方案；starting 中禁用防连点） -->
       <template v-if="phase === 'select' || phase === 'starting'">
-        <span class="hint">{{ phase === "starting" ? "正在打开浏览器…" : "录制会话全局一次只能有一个。" }}</span>
-        <span class="rec-footer-spacer"></span>
         <button
           type="button"
           class="btn btn-sm btn-primary"
@@ -217,21 +256,21 @@ async function onSave(): Promise<void> {
         </button>
       </template>
       <!-- 录制中：放弃（discard，不落盘）与完成（取回动作进预览） -->
-      <template v-else-if="phase === 'recording' || phase === 'finishing'">
+      <template v-else-if="inRecording">
         <button
           type="button"
           class="btn btn-sm"
           data-testid="record-abandon"
-          :disabled="phase === 'finishing'"
+          :disabled="ending"
           @click="abandonRecording"
         >
-          放弃录制
+          {{ phase === "discarding" ? "正在放弃…" : "放弃录制" }}
         </button>
         <button
           type="button"
           class="btn btn-sm btn-primary"
           data-testid="record-finish"
-          :disabled="phase === 'finishing'"
+          :disabled="ending"
           @click="finishRecording"
         >
           {{ phase === "finishing" ? "正在结束…" : "完成录制" }}
@@ -312,7 +351,7 @@ async function onSave(): Promise<void> {
 
 .rec-step {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--space-sm);
   min-width: 0;
 }
@@ -331,19 +370,25 @@ async function onSave(): Promise<void> {
   font-size: var(--text-xs);
 }
 
-.rec-step-code {
+.rec-step-details {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 2px var(--space-sm);
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  padding-block: 3px;
+}
+
+.rec-step-code {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
 }
 
-/* 填写值排在选择器之后并允许换行展示（占位符 {{USERNAME}} 要原样可见） */
 .rec-step-value {
-  flex-shrink: 0;
   color: var(--text-primary);
 }
 
@@ -364,7 +409,12 @@ async function onSave(): Promise<void> {
   transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
 }
 
-.rec-step-remove:hover {
+.rec-step-remove:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.rec-step-remove:enabled:hover {
   color: var(--danger);
   background: var(--danger-bg);
 }
@@ -376,10 +426,6 @@ async function onSave(): Promise<void> {
   font-size: var(--text-sm);
 }
 
-/* footer 左侧说明文字与右侧按钮组之间撑开 */
-.rec-footer-spacer {
-  flex: 1;
-}
 
 @media (max-width: 640px) {
   .rec-step {

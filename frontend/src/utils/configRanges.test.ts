@@ -137,12 +137,12 @@ describe("validateRangeValues", () => {
   it("NaN（清空输入框）被拦住——它参与比较恒为 false，是最容易漏的一种", () => {
     const r = validateRangeValues({ "browser.timeout": Number.NaN });
     expect(r.errors).toHaveLength(1);
-    expect(r.errors[0]).toContain("整数");
+    expect(r.errors[0]).toEqual({ binding: "browser.timeout", message: "浏览器操作超时（秒）必须是整数" });
   });
 
   it("非整数被拦住", () => {
     const r = validateRangeValues({ "monitor.check_interval_seconds": 20.5 });
-    expect(r.errors).toEqual(["检测间隔（秒）必须是整数"]);
+    expect(r.errors).toEqual([{ binding: "monitor.check_interval_seconds", message: "检测间隔（秒）必须是整数" }]);
   });
 
   it("越出建议区间只警告、不阻断（后端是裸 u32 直收，硬拦会让旧配置存不回去）", () => {

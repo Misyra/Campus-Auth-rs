@@ -31,7 +31,7 @@ use crate::web::routes::monitor::MonitorStatusData;
 /// monitor 域 `MonitorStatusData`），运行时载荷类型不变。
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "type", content = "data")]
-pub(crate) enum WsMessage {
+pub(crate) enum WsMessage<'a> {
     /// 日志条目
     #[schema(value_type = WsLogEntryData)]
     #[serde(rename = "log")]
@@ -39,7 +39,7 @@ pub(crate) enum WsMessage {
     /// 状态快照
     #[schema(value_type = MonitorStatusData)]
     #[serde(rename = "status")]
-    Status(StatusSnapshot),
+    Status(&'a StatusSnapshot),
     /// 心跳响应（对客户端 `{"type":"ping"}` 的回复，无 data 字段）
     #[serde(rename = "pong")]
     Pong,
@@ -301,7 +301,7 @@ async fn send_msg(socket: &mut WebSocket, msg: Message, conn_id: u64) -> bool {
 }
 
 /// 序列化 WsMessage 并通过 socket 发送，失败返回 false 表示客户端已断开
-async fn send_ws(socket: &mut WebSocket, msg: &WsMessage, conn_id: u64) -> bool {
+async fn send_ws(socket: &mut WebSocket, msg: &WsMessage<'_>, conn_id: u64) -> bool {
     match serde_json::to_string(msg) {
         Ok(json) => send_msg(socket, Message::Text(json.into()), conn_id).await,
         Err(e) => {
@@ -320,7 +320,7 @@ async fn handle_logs(mut socket: WebSocket, state: AppState, conn_id: u64) {
     // 首帧同步：立即发送当前状态快照
     {
         let snapshot = status_rx.borrow().clone();
-        if !send_ws(&mut socket, &WsMessage::Status(snapshot), conn_id).await {
+        if !send_ws(&mut socket, &WsMessage::Status(&snapshot), conn_id).await {
             return;
         }
     }
@@ -360,7 +360,7 @@ async fn handle_logs(mut socket: WebSocket, state: AppState, conn_id: u64) {
                     break;
                 }
                 let snapshot = status_rx.borrow().clone();
-                if !send_ws(&mut socket, &WsMessage::Status(snapshot), conn_id).await {
+                if !send_ws(&mut socket, &WsMessage::Status(&snapshot), conn_id).await {
                     break;
                 }
             }

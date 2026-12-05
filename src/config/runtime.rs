@@ -9,8 +9,9 @@ use zeroize::Zeroizing;
 use crate::config::ConfigError;
 use crate::config::crypto::PasswordCrypto;
 use crate::config::schema::{
-    AppSettings, BrowserSettings, LoggingSettings, MonitorSettings, PauseSettings, ProfileData,
-    RetrySettings, SettingsData, UpdaterSettings, WorkerSettings,
+    AppSettings, BrowserSettings, LoggingSettings, MonitorSettings, PauseSettings,
+    PersistentBrowserSession, ProfileData, RetrySettings, SettingsData, UpdaterSettings,
+    WorkerSettings,
 };
 
 /// 配置变更信号，通过 mpsc 通道从 ConfigService 通知 SchedulerService 等消费者
@@ -133,6 +134,8 @@ pub struct RuntimeConfig {
     pub network: crate::network::settings::NetworkSettings,
     /// 浏览器启动参数
     pub browser: BrowserSettings,
+    /// 浏览器持久会话的全局开关和录制。
+    pub persistent_browser_session: PersistentBrowserSession,
     /// 网络探测参数
     pub monitor: MonitorSettings,
     /// 暂停时段配置
@@ -199,6 +202,7 @@ pub fn build_runtime_config(
     Ok(RuntimeConfig {
         network: crate::network::settings::NetworkSettings::effective(profile, &settings.global),
         browser: settings.global.browser.clone(),
+        persistent_browser_session: settings.global.persistent_browser_session.clone(),
         monitor: settings.global.monitor.clone(),
         pause: settings.global.pause.clone(),
         logging: settings.global.logging.clone(),
@@ -269,6 +273,7 @@ mod tests {
         let rc = RuntimeConfig {
             network: Default::default(),
             browser: BrowserSettings::default(),
+            persistent_browser_session: PersistentBrowserSession::default(),
             monitor: MonitorSettings::default(),
             pause: PauseSettings::default(),
             logging: LoggingSettings::default(),

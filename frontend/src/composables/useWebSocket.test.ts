@@ -19,6 +19,7 @@ const ensureMock = vi.fn(async (): Promise<string | null> => "cached-token");
 const refreshMock = vi.fn(async (): Promise<string | null> => "fresh-token");
 const fetchStatusMock = vi.fn(async () => {});
 const fetchLogsMock = vi.fn(async () => {});
+const resetRealtimeLogDedupMock = vi.fn();
 /** 捕获 onAuthReady 登记的监听器，测试里手动触发「token 后到」事件 */
 const authReadyListeners: Array<(token: string) => void> = [];
 /** useDebug.handleDebugSessionClosed 桩（debug_session_closed 分发断言用） */
@@ -47,6 +48,7 @@ vi.mock("./useStatus", () => ({
 vi.mock("./useLogs", () => ({
   useLogs: () => ({
     fetchLogs: () => fetchLogsMock(),
+    resetRealtimeLogDedup: () => resetRealtimeLogDedupMock(),
     appendLogs: vi.fn(),
     autoScroll: { value: true },
   }),
@@ -184,6 +186,7 @@ describe("useWebSocket 重连调度", () => {
     FakeSocket.last?.onopen?.();
     expect(fetchStatusMock).toHaveBeenCalled();
     expect(cb).toHaveBeenCalled();
+    expect(resetRealtimeLogDedupMock).toHaveBeenCalled();
     off();
 
     // 9) P2-7 就绪事件驱动：回到 unauthorized 退避后 token 后到 → 立即重连

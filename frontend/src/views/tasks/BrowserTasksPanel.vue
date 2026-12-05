@@ -18,71 +18,57 @@ import AppDropdownMenu from "@/components/common/AppDropdownMenu.vue";
 import AppDropdownMenuItem from "@/components/common/AppDropdownMenuItem.vue";
 import IconApp from "@/components/common/IconApp.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import ListLoadError from "@/components/common/ListLoadError.vue";
+import TaskOrderCell from "./TaskOrderCell.vue";
+import TaskListSearch from "./TaskListSearch.vue";
+import TaskLoginTools from "./TaskLoginTools.vue";
 import FieldHelp from "@/components/common/FieldHelp.vue";
 import CommunityTasksEntry from "@/components/common/CommunityTasksEntry.vue";
 import TaskRecordingDialog from "./TaskRecordingDialog.vue";
 import { useTaskRecording } from "./useTaskRecording";
 import { computed, onMounted, ref, watch } from "vue";
 import { useTasks } from "@/composables/useTasks";
-import { useScripts } from "@/composables/useScripts";
-import { useHttpTasks } from "@/composables/useHttpTasks";
 import { useRepoImport } from "@/composables/useRepoImport";
 import { useProfiles } from "@/composables/useProfiles";
 import { useTaskEditorQuery } from "@/composables/useTaskEditorQuery";
 import { useTaskDirectory } from "@/composables/useTaskDirectory";
 import { useDragSort } from "@/utils/drag";
 import { useDebug } from "@/composables/useDebug";
-import { autosaveLabel } from "@/utils/autosave";
+import TaskSaveStatus from "./TaskSaveStatus.vue";
 import { formatMtime } from "@/utils/formatters";
-import { TASK_REPO_URL, TUTORIAL_VIDEO_RECORD_URL } from "@/utils/constants";
+import { TUTORIAL_VIDEO_RECORD_URL } from "@/utils/constants";
 import type { ProfileSummary } from "@/api/types";
 
 const t = useTasks();
-const s = useScripts();
-const h = useHttpTasks();
 const repo = useRepoImport();
 const debug = useDebug();
 const recording = useTaskRecording();
 const { profiles } = useProfiles();
 
-// B1：拖拽排序必须互传全量——后端 order 接口会整体替换三组顺序，
-// 漏传的一组会被清空，因此另两类任务的列表也要一并传入用于持久化
-const drag = useDragSort(t.tasks, { tasks: t.tasks, scripts: s.scripts, http: h.httpTasks });
-
-/** 实际列表（任务目录的浏览器任务视图） */
-const browserTasks = computed(() => t.tasks.value);
-
-// 首拉在途：空列表可能只是「还没拉到」，先给加载态再判空（避免首屏闪「暂无任务配置」）
 const directory = useTaskDirectory();
-const listLoading = computed(() => directory.loading.value && !directory.loaded.value);
+const browserTasks = t.tasks;
 
 // ===== 二级编辑页路由语义：?task=<id> =====
 /** 编辑态判据只有一个：草稿非空（query 只是"意图"，见 useTaskEditorQuery） */
 const isEditing = computed(() => !!t.editingTask.value);
 const currentId = computed(() => t.editingTask.value?.id ?? "");
 
-const { resolve, openIfNeeded, syncQuery, clearQuery } = useTaskEditorQuery({
+const { resolve, syncQuery: openEditor, returnToList, startNew } = useTaskEditorQuery({
   exists: (id) => browserTasks.value.some((task) => task.id === id),
-  open: (id) => t.showTaskEditor(id),
+  open: t.showTaskEditor,
+  close: t.closeTaskEditor,
+  discard: t.clearTaskDraft,
+  hasDraft: () => isEditing.value,
   currentId: () => currentId.value,
 });
 
-/** 进入编辑态：写 ?task=<id>（history push，返回即列表） */
-function openEditor(taskId: string): void {
-  syncQuery(taskId);
-  openIfNeeded(taskId);
-}
-
-/** 返回列表态：先撤 query，再关编辑器（在途改动补一发保存，见 useTasks） */
-async function closeEditor(): Promise<void> {
-  clearQuery();
-  await t.closeTaskEditor();
-}
-
-/** 新建：只在内存里起一份草稿（**不落盘**），首次真实改动才由自动保存创建文件 */
 function onNewTask(): void {
-  clearQuery();
-  t.createTask();
+  void startNew(t.createTask);
+}
+
+async function copyTask(id: string): Promise<void> {
+  const copiedId = await t.duplicateTask(id);
+  if (copiedId) openEditor(copiedId);
 }
 
 /**
@@ -95,7 +81,7 @@ watch(
   () => t.isNewDraft.value,
   (isNew) => {
     const id = currentId.value;
-    if (!isNew && id) syncQuery(id);
+    if (!isNew && id) openEditor(id);
   },
 );
 
@@ -113,6 +99,7 @@ const visibleTasks = computed(() => {
       (task.description ?? "").toLowerCase().includes(q),
   );
 });
+const drag = useDragSort(t.tasks, (ids) => directory.saveTaskOrder("all", ids), visibleTasks);
 
 /**
  * 方案绑定索引：任务 id → 引用它的方案名（列表「绑定方案」列的数据源）。
@@ -155,10 +142,6 @@ const jsonGate = computed<string[]>(() => {
   return t.jsonError.value ? ["JSON 语法"] : [];
 });
 
-/** 自动保存状态字：缺口优先于 idle/saved，新建未落盘时改口（见 utils/autosave） */
-const autosaveText = computed(() =>
-  autosaveLabel(t.autosaveState.value, jsonGate.value, t.isNewDraft.value),
-);
 
 /** 调试动作的禁用条件：未落盘的新建草稿没有可调试的对象 */
 const debugDisabled = computed(
@@ -202,38 +185,27 @@ onMounted(async () => {
           wide
         />
       </h2>
-      <input
-        v-model="searchQuery"
-        class="tsk-search"
-        type="text"
-        placeholder="搜索名称 / ID / 描述"
-        aria-label="搜索浏览器任务"
-      />
-      <CommunityTasksEntry />
-      <button type="button" class="btn btn-sm" title="录制浏览器操作自动生成任务" @click="recording.openDialog()">
-        <IconApp name="target" class="icon-sm" />
-        录制新任务
-      </button>
-      <button type="button" class="btn btn-sm" title="从文件导入任务" @click="t.importTask()">
-        <IconApp name="upload" class="icon-sm" />
-        从文件导入
-      </button>
-      <!-- 外链但仍是工具栏里的一个动作：这里不能用 `btn-ghost`——它同时抹掉底色与边框，
-           于是这个 108px 的盒子变成"夹在两个按钮中间的裸文字"，看着不像能点。
-           与旁边的「导入」同一套外观（外部去向由 title 说明）。 -->
-      <a :href="TASK_REPO_URL" target="_blank" rel="noopener" class="btn btn-sm" title="把你的登录任务分享到任务仓库，供他人一键导入">
-        <IconApp name="share-2" class="icon-sm" />
-        分享适配
-      </a>
-      <button type="button" class="btn btn-sm btn-primary" @click="onNewTask">
-        <IconApp name="plus" class="icon-sm" />
-        新建任务
-      </button>
+      <div v-if="directory.loaded.value" class="tsk-toolbar-actions">
+        <TaskListSearch v-model="searchQuery" label="搜索浏览器任务" placeholder="搜索名称 / ID / 描述" />
+        <CommunityTasksEntry v-if="browserTasks.length" />
+        <TaskLoginTools recording @record="recording.openDialog()" @import="t.importTask()" />
+        <button v-if="browserTasks.length" type="button" class="btn btn-sm btn-primary" @click="onNewTask">
+          <IconApp name="plus" class="icon-sm" />
+          新建任务
+        </button>
+      </div>
     </div>
 
-    <div class="card tsk-table-card">
+    <ListLoadError
+      v-if="directory.loadFailed.value"
+      title="浏览器任务加载失败"
+      :cached="directory.loaded.value"
+      :loading="directory.loading.value"
+      @retry="directory.fetchDirectory(true)"
+    />
+    <div v-if="directory.loaded.value || !directory.loadFailed.value" class="card tsk-table-card">
       <table class="tsk-table">
-        <colgroup>
+        <colgroup v-if="browserTasks.length">
           <col class="tsk-col-drag" />
           <col class="tsk-col-name" />
           <col class="tsk-col-id" />
@@ -241,9 +213,9 @@ onMounted(async () => {
           <col class="tsk-col-mtime" />
           <col class="tsk-col-actions" />
         </colgroup>
-        <thead>
+        <thead v-if="browserTasks.length">
           <tr>
-            <th scope="col" class="tsk-drag-cell"></th>
+            <th scope="col" class="tsk-drag-cell"><span class="sr-only">排序</span></th>
             <th scope="col">名称</th>
             <th scope="col" class="tsk-cell-id">任务 ID</th>
             <th scope="col" class="tsk-cell-bind">绑定方案</th>
@@ -252,15 +224,16 @@ onMounted(async () => {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="listLoading">
+          <tr v-if="!directory.loaded.value">
             <td colspan="6">
               <div class="loading-state"><div class="spinner"></div><p>正在加载任务…</p></div>
             </td>
           </tr>
           <tr v-else-if="!browserTasks.length">
             <td colspan="6">
-              <EmptyState icon="layout" :stroke-width="1.5" title="暂无任务配置" description="点击上方「社区任务」使用已有登录流程，或新建任务">
+              <EmptyState icon="layout" :stroke-width="1.5" title="暂无任务配置" description="在社区任务库搜索学校，导入现成的登录流程">
                 <template #actions>
+                  <CommunityTasksEntry>从社区导入</CommunityTasksEntry>
                   <button type="button" class="btn btn-sm btn-primary" @click="onNewTask">
                     <IconApp name="plus" />新建任务
                   </button>
@@ -276,50 +249,18 @@ onMounted(async () => {
           <tr
             v-for="task in visibleTasks"
             :key="task.id"
-            data-draggable-list
-            @dragstart="drag.handleDragStart($event, drag.indexOf(task.id))"
-            @dragover="drag.onDragOver($event, drag.indexOf(task.id))"
-            @drop="drag.onDrop($event, drag.indexOf(task.id))"
-            @dragend="drag.onDragEnd($event)"
+            v-bind="drag.rowBindings(task.id)"
             @click="openEditor(task.id)"
           >
-            <td class="tsk-drag-cell" @click.stop>
-              <div class="tsk-order-group">
-                <!-- 拖拽把手是指针专用装饰：键盘排序走旁边「上移 / 下移」按钮，
-                     屏读器不播报避免与按钮重复（no-static 由此豁免） -->
-                <div
-                  class="task-drag-handle"
-                  title="拖拽排序"
-                  aria-hidden="true"
-                  @mousedown="drag.onHandleMouseDown($event)"
-                  @mouseup="drag.onHandleMouseUp($event)"
-                >
-                  <IconApp name="list" class="icon-sm" />
-                </div>
-                <button
-                  type="button"
-                  class="tsk-order-btn"
-                  :title="`上移：${task.name || task.id}`"
-                  :aria-label="`上移：${task.name || task.id}`"
-                  :disabled="drag.indexOf(task.id) === 0"
-                  @click="drag.moveBy(task.id, -1)"
-                >
-                  <IconApp name="chevron-up" class="icon-sm" />
-                </button>
-                <button
-                  type="button"
-                  class="tsk-order-btn"
-                  :title="`下移：${task.name || task.id}`"
-                  :aria-label="`下移：${task.name || task.id}`"
-                  :disabled="drag.indexOf(task.id) === t.tasks.value.length - 1"
-                  @click="drag.moveBy(task.id, 1)"
-                >
-                  <IconApp name="chevron-down" class="icon-sm" />
-                </button>
-              </div>
-            </td>
+            <TaskOrderCell
+              :name="task.name || task.id"
+              :position="drag.indexOf(task.id)"
+              :count="visibleTasks.length"
+              :saving="drag.saving.value"
+              :move="(delta) => drag.moveBy(task.id, delta)"
+            />
             <td>
-              <span class="tsk-name">{{ task.name || task.id }}</span>
+              <span class="tsk-name" :title="task.name || task.id">{{ task.name || task.id }}</span>
               <span v-if="task.description" class="tsk-name-sub">{{ task.description }}</span>
             </td>
             <td class="tsk-cell-id tsk-cell-ellipsis"><span class="tsk-mono">{{ task.id }}</span></td>
@@ -342,7 +283,7 @@ onMounted(async () => {
               </button>
               <button
                 type="button"
-                class="btn btn-sm btn-icon-only"
+                class="btn btn-sm btn-icon-only tsk-row-shortcut"
                 :title="`调试运行：${task.name || task.id}`"
                 :aria-label="`调试运行：${task.name || task.id}`"
                 :disabled="debug.loading.value"
@@ -357,7 +298,7 @@ onMounted(async () => {
                   </button>
                 </template>
                 <AppDropdownMenuItem :disabled="debug.loading.value" @select="debug.startDebug(task.id)">调试</AppDropdownMenuItem>
-                <AppDropdownMenuItem :disabled="t.duplicatingIds.has(task.id)" @select="t.duplicateTask(task.id)">复制为新任务</AppDropdownMenuItem>
+                <AppDropdownMenuItem :disabled="t.duplicatingIds.has(task.id)" @select="copyTask(task.id)">复制为新任务</AppDropdownMenuItem>
                 <AppDropdownMenuItem :disabled="t.exportingIds.has(task.id)" @select="t.exportTask(task.id)">导出 JSON</AppDropdownMenuItem>
                 <AppDropdownMenuItem
                   class="tsk-menu-danger"
@@ -374,7 +315,7 @@ onMounted(async () => {
         <span>共 {{ browserTasks.length }} 个任务</span>
         <span v-if="searchQuery.trim()">· {{ visibleTasks.length }} 个匹配</span>
         <span class="tsk-spacer"></span>
-        <span>点行进入编辑 · 改动自动保存</span>
+        <span class="tsk-foot-hint">点行进入编辑 · 改动自动保存</span>
       </div>
     </div>
   </div>
@@ -382,7 +323,7 @@ onMounted(async () => {
   <!-- ==================== 编辑态（二级页） ==================== -->
   <div v-else-if="t.editingTask.value" class="tsk-editor-page">
     <div class="tsk-crumb">
-      <button type="button" class="tsk-crumb-back" @click="closeEditor">
+      <button type="button" class="tsk-crumb-back" @click="returnToList">
         <IconApp name="chevron-down" class="icon-sm tsk-crumb-icon" />
         返回任务
       </button>
@@ -392,7 +333,7 @@ onMounted(async () => {
 
     <div class="tsk-editor-head">
       <h2 class="tsk-editor-title">{{ t.editingTask.value.name || '未命名任务' }}</h2>
-      <span :class="autosaveText.cls">{{ autosaveText.text }}</span>
+      <TaskSaveStatus :state="t.autosaveDisplayState.value" :gaps="jsonGate" :is-new="t.isNewDraft.value" @retry="t.retrySave" />
       <span class="tsk-spacer"></span>
       <button type="button" class="btn btn-sm" title="导出任务 JSON" @click="t.exportTask(t.editingTask.value.id)">
         <IconApp name="download" class="icon-sm" />
@@ -544,15 +485,9 @@ onMounted(async () => {
 
 <style scoped>
 /* 面板专属样式：共享版式（列表页 / 表格 / 菜单 / 二级页 / 状态字 / 键值块）在
-   styles/pages/tasks.css 的 `tsk-*` 组里，这里只留 JSON 编辑器与本表的一处列宽 */
+   styles/pages/tasks.css 的 `tsk-*` 组里，这里只留 JSON 编辑器 */
 
-/* 描述并入名称格之后本表不再有独立的弹性列，故让**名称列**吃剩余宽度
-   （fixed 布局下 auto 列分得剩余空间；不改的话剩下 5 列会被等比例放大，
-   名称两行反而分不到最宽）。列宽分叉走共享类的 --tsk-col-name-w 变量口，
-   不在 scoped 直改共享类声明值。 */
-.tsk-table-card .tsk-table {
-  --tsk-col-name-w: auto;
-}
+
 
 /* JSON 正文编辑器：等宽 + 可纵向拉伸（中文描述与长步骤数组都要能读） */
 .task-json-editor {

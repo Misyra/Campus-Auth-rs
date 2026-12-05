@@ -2,11 +2,12 @@
 /** 认证方案页：方案列表与编辑器、重定向检测及活动方案切换 */
 import IconApp from "@/components/common/IconApp.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import ListLoadError from "@/components/common/ListLoadError.vue";
 import FieldHelp from "@/components/common/FieldHelp.vue";
 import LoginChannelField from "@/components/common/LoginChannelField.vue";
 import ProxyBypassHelp from "@/components/common/ProxyBypassHelp.vue";
 import NetworkEgressFields from "@/components/common/NetworkEgressFields.vue";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useProfiles } from "@/composables/useProfiles";
 import { useRedirectTest } from "@/composables/useRedirectTest";
@@ -23,15 +24,36 @@ import { downloadBlob, isProfileSharePayload, shareFileName, unwrapSharePayload 
 import Modal from "@/components/common/Modal.vue";
 import CustomSelect from "@/components/common/CustomSelect.vue";
 import type { SelectOption } from "@/components/common/CustomSelect.vue";
-import type { ProfileSharePayload } from "@/api/types";
-import PersistentSessionSection from "@/views/profiles/PersistentSessionSection.vue";
+import type { NetworkDetectResult, ProfileSharePayload } from "@/api/types";
 import { useToast } from "@/composables/useToast";
 import { frontendLogger } from "@/utils/logger";
 
+function wifiAccessHint(result: NetworkDetectResult): string {
+  switch (result.wifi_location_access) {
+    case "required":
+      return result.can_request_wifi_access ? "读取 Wi‑Fi 名称需要 macOS 定位授权" : "请在 Mac 本机控制台授权读取 Wi‑Fi 名称";
+    case "requested":
+      return "请在 macOS 弹窗中授权，然后重新检测";
+    case "denied":
+      return "请在 macOS「隐私与安全性 → 定位服务」中允许认证喵，然后重新检测";
+    default:
+      return "未读取到 Wi‑Fi 名称";
+  }
+}
+
 const p = useProfiles();
+const { detectResult, editorDetectResult } = p;
+const detectedProfileName = computed(() => {
+  const result = detectResult.value;
+  if (!result || result === "failed" || !result.matched_profile_id) return null;
+  return result.matched_profile_name || result.matched_profile_id;
+});
 const { busy } = useStatus();
 const redirectTest = useRedirectTest();
 const { toastOnly } = useToast();
+const editorRequests = new AbortController();
+let explicitlyOpened = false;
+onBeforeUnmount(() => editorRequests.abort());
 
 /** 用草稿中的自定义触发地址（空值即内置默认）启动一次可见浏览器检测。 */
 async function testRedirectForEditor(): Promise<void> {
@@ -52,7 +74,9 @@ async function testRedirectForEditor(): Promise<void> {
  */
 onMounted(async () => {
   await p.fetchProfiles();
-  if (await p.openActiveProfileForEdit()) showEditor.value = true;
+  if (!explicitlyOpened && !editorRequests.signal.aborted && await p.openActiveProfileForEdit(editorRequests.signal)) {
+    showEditor.value = true;
+  }
 });
 
 // 编辑模式：true = 显示编辑器，false = 显示列表
@@ -110,17 +134,12 @@ const profileCarrier = computed<string>({
 const { showCustomCarrier, carrierSelection, customCarrierValue } = useCarrierField(profileCarrier);
 
 async function openEditor(profileId: string | null) {
-  await p.showProfileEditor(profileId ?? undefined);
-  // 仅当编辑器真正打开（未被 dirty 确认拦截）时才切到编辑视图
-  if (p.editingProfile.value) showEditor.value = true;
+  explicitlyOpened = true;
+  if (await p.showProfileEditor(profileId ?? undefined, editorRequests.signal)) showEditor.value = true;
 }
 
 async function closeEditor() {
-  // 带未保存确认：若用户取消放弃，则保留在编辑视图（历史遗留 F4/F5）
-  await p.closeProfileEditor();
-  if (!p.editingProfile.value) {
-    showEditor.value = false;
-  }
+  if (await p.closeProfileEditor()) showEditor.value = false;
 }
 
 async function saveAndClose() {
@@ -280,7 +299,7 @@ async function confirmImport(): Promise<void> {
     <template v-if="showEditor && p.editingProfile.value">
       <div class="profiles-topbar profile-editor-topbar">
         <div class="profile-editor-topbar-left">
-          <button class="btn btn-sm" @click="closeEditor">
+          <button class="btn btn-sm" type="button" @click="closeEditor" :disabled="p.profileSaving.value">
             <IconApp name="arrow-left" class="icon-sm" />
             返回方案列表
           </button>
@@ -291,6 +310,7 @@ async function confirmImport(): Promise<void> {
           v-if="!p.editingProfile.value._isNew"
           :model-value="p.editingProfile.value.id"
           :options="editorProfileOptions"
+          :disabled="p.profileSaving.value"
           compact
           title="切换到其它方案"
           class="profile-editor-switch"
@@ -303,8 +323,8 @@ async function confirmImport(): Promise<void> {
         >当前使用</span>
       </div>
 
-      <div class="card profile-editor-card">
-        <div class="card-body profile-editor-body">
+      <div class="card profile-editor-card" :aria-busy="p.profileSaving.value || p.profileOpening.value">
+        <div class="card-body profile-editor-body" :inert="p.profileSaving.value || p.profileOpening.value">
           <!-- 基本信息 -->
           <div class="editor-section">
             <div class="editor-section-label">基本信息</div>
@@ -321,7 +341,7 @@ async function confirmImport(): Promise<void> {
             </div>
           </div>
 
-          <!-- 网络匹配：默认折叠。多数用户只有一个网络环境、不用不到按网关/SSID
+          <!-- 网络匹配：默认折叠。多数用户只有一个网络环境、用不到按网关/SSID
                自动切换，展开会白占首屏；已填过匹配规则的方案默认展开，否则用户看不到
                自己配过什么。折叠状态放在本组件（不持久化）——它只是当次的查看偏好。 -->
           <div class="editor-section editor-collapse-section" :class="{ 'editor-collapsed': !matchExpanded }">
@@ -330,44 +350,55 @@ async function confirmImport(): Promise<void> {
               role="button"
               tabindex="0"
               :aria-expanded="matchExpanded"
+              aria-controls="prof-network-match"
               @click="matchExpanded = !matchExpanded"
-              @keydown.enter.prevent="matchExpanded = !matchExpanded"
-              @keydown.space.prevent="matchExpanded = !matchExpanded"
+              @keydown.enter.self.prevent="matchExpanded = !matchExpanded"
+              @keydown.space.self.prevent="matchExpanded = !matchExpanded"
             >
               网络匹配
               <!-- 这里曾是裸拷贝的 .field-help span（靠伪元素气泡）；收编进组件，
                    点击 ? 钉住说明不再误触发折叠头的展开/收起（组件内部 click.stop） -->
-              <FieldHelp text="设置匹配规则后，自动切换时会根据当前网络环境选择对应方案。两项都留空则仅手动切换。" />
+              <FieldHelp text="自动切换会核对已填写的规则。两项都填时网关 IP 和 Wi‑Fi 名称必须同时匹配，只填一项就只核对该项。" />
               <!-- 折叠时把已配置的值透出来，避免"看不见就以为没配" -->
               <span v-if="!matchExpanded && matchSummary" class="editor-collapse-summary">{{ matchSummary }}</span>
               <IconApp name="chevron-down" class="editor-collapse-chevron" />
             </div>
-            <div v-show="matchExpanded">
+            <div v-show="matchExpanded" id="prof-network-match">
               <div class="editor-network-detect">
-                <button class="btn btn-sm" @click="p.detectNetworkForEditor()" :disabled="busy.editorDetect">
+                <button type="button" class="btn btn-sm" @click="p.detectNetworkForEditor()" :disabled="busy.editorDetect">
                   <IconApp name="globe" class="icon-sm" />
                   {{ busy.editorDetect ? '检测中...' : '检测当前网络' }}
                 </button>
-                <span v-if="p.editorDetectResult.value" class="editor-detect-info">
-                  <span v-if="p.editorDetectResult.value.gateway_ip" class="editor-detect-tag">
-                    网关 <code>{{ p.editorDetectResult.value.gateway_ip }}</code>
-                    <button class="btn btn-link" @click="p.editingProfile.value.gateway_ip = p.editorDetectResult.value.gateway_ip">填入</button>
-                  </span>
-                  <span v-if="p.editorDetectResult.value.ssid" class="editor-detect-tag">
-                    SSID <code>{{ p.editorDetectResult.value.ssid }}</code>
-                    <button class="btn btn-link" @click="p.editingProfile.value.wifi_ssid = p.editorDetectResult.value.ssid">填入</button>
-                  </span>
-                  <span v-if="!p.editorDetectResult.value.gateway_ip && !p.editorDetectResult.value.ssid" class="editor-detect-tag muted">未能获取网络信息</span>
+                <span class="editor-detect-info" aria-live="polite">
+                  <span v-if="editorDetectResult === 'failed'" class="editor-detect-tag muted">检测失败，请重试</span>
+                  <template v-else-if="editorDetectResult">
+                    <span v-if="editorDetectResult.gateway_ip" class="editor-detect-tag">
+                      <span>网关 <code>{{ editorDetectResult.gateway_ip }}</code></span>
+                      <span v-if="p.editingProfile.value.gateway_ip === editorDetectResult.gateway_ip">已填入</span>
+                      <button v-else type="button" class="btn btn-link" @click="p.editingProfile.value.gateway_ip = editorDetectResult.gateway_ip">填入网关</button>
+                    </span>
+                    <span v-else class="editor-detect-tag muted">未读取到网关</span>
+                    <span v-if="editorDetectResult.ssid" class="editor-detect-tag">
+                      <span>Wi‑Fi <code>{{ editorDetectResult.ssid }}</code></span>
+                      <span v-if="p.editingProfile.value.wifi_ssid === editorDetectResult.ssid">已填入</span>
+                      <button v-else type="button" class="btn btn-link" @click="p.editingProfile.value.wifi_ssid = editorDetectResult.ssid">填入 Wi‑Fi 名称</button>
+                    </span>
+                    <span v-else class="editor-detect-tag muted">
+                      <span>{{ wifiAccessHint(editorDetectResult) }}</span>
+                      <button v-if="editorDetectResult.can_request_wifi_access"
+                        type="button" class="btn btn-link" @click="p.detectNetworkForEditor(true)">授权读取 Wi‑Fi 名称</button>
+                    </span>
+                  </template>
                 </span>
               </div>
               <div class="form-row">
                 <div class="form-group">
                   <label for="prof-gateway">网关 IP</label>
-                  <input id="prof-gateway" v-model.trim="p.editingProfile.value.gateway_ip" type="text" placeholder="192.168.1.1" />
+                  <input id="prof-gateway" v-model.trim="p.editingProfile.value.gateway_ip" type="text" placeholder="选填，例如 192.168.1.1" />
                 </div>
                 <div class="form-group">
-                  <label for="prof-ssid">WiFi 名称（SSID）</label>
-                  <input id="prof-ssid" v-model.trim="p.editingProfile.value.wifi_ssid" type="text" placeholder="Campus-Dorm-5G" />
+                  <label for="prof-ssid">Wi‑Fi 名称（SSID）</label>
+                  <input id="prof-ssid" v-model.trim="p.editingProfile.value.wifi_ssid" type="text" placeholder="选填，可手动输入" />
                 </div>
               </div>
             </div>
@@ -380,10 +411,9 @@ async function confirmImport(): Promise<void> {
               <div class="form-row">
                 <div class="form-group">
                   <label for="prof-username">账号</label>
-                  <!-- 此前占位写「留空使用全局」是错的：没有全局账号，登录仅在方案之间
-                       回退（resolve_profile），留空即校验失败。文案必须与实际行为一致。 -->
                   <input id="prof-username" v-model.trim="p.editingProfile.value.username" type="text" placeholder="学号 / 上网账号" />
-                  <span class="hint">留空无法自动认证。</span>
+                  <span v-if="p.editingProfile.value.login_channel === 'browser'" class="hint">启用持久会话时，账号密码可由浏览器保存。</span>
+                  <span v-else class="hint">此登录方式需要填写账号。</span>
                 </div>
                 <div class="form-group">
                   <label for="prof-password">密码</label>
@@ -405,7 +435,7 @@ async function confirmImport(): Promise<void> {
                     type="button" class="btn btn-secondary btn-sm" @click="p.cancelClearPassword()">
                     撤销清除
                   </button>
-                  <span class="hint" v-if="p.editingProfile.value._clearPassword">保存后该方案的密码将被清空，自动登录会提示缺密码。</span>
+                  <span class="hint" v-if="p.editingProfile.value._clearPassword">保存后会清除本方案保存的密码。</span>
                   <span class="hint" v-else>密码加密保存于本机，不随方案导出。</span>
                 </div>
               </div>
@@ -480,18 +510,12 @@ async function confirmImport(): Promise<void> {
             />
           </div>
 
-          <!-- 持久会话（浏览器记住密码）：仅浏览器渠道有意义（后端登录编排按渠道
-               门控）；新建草稿传入 undefined profile-id，分区只给开关与指引 -->
-          <PersistentSessionSection
-            v-if="p.editingProfile.value.login_channel === 'browser'"
-            v-model="p.editingProfile.value"
-            :profile-id="p.editingProfile.value._isNew ? undefined : p.editingProfile.value.id"
-            @session-stopped="p.fetchProfiles(true)"
-          />
         </div>
         <div class="card-footer">
-          <button class="btn btn-secondary" @click="closeEditor">取消</button>
-          <button class="btn btn-primary" @click="saveAndClose" :disabled="p.profileSaving.value">保存方案</button>
+          <button class="btn btn-secondary" type="button" @click="closeEditor" :disabled="p.profileSaving.value">取消</button>
+          <button class="btn btn-primary" type="button" @click="saveAndClose" :disabled="p.profileSaving.value || p.profileOpening.value">
+            {{ p.profileSaving.value ? '保存中…' : '保存方案' }}
+          </button>
         </div>
       </div>
     </template>
@@ -511,8 +535,8 @@ async function confirmImport(): Promise<void> {
         <div class="profiles-topbar-actions">
           <!-- 此处原写作 `toggle compact`：`.compact` 只在 custom-select.css 里定义，
                对 .toggle 完全无效（是"幽灵修饰类"），故去掉，避免让人以为存在紧凑变体。 -->
-          <label class="toggle" title="开启后根据检测到的网关 IP 自动切换到匹配的方案">
-            <input type="checkbox" :checked="p.autoSwitch.value" @change="p.toggleAutoSwitch()" />
+          <label class="toggle" title="开启后按方案设置的网关 IP 或 Wi‑Fi 名称自动切换">
+            <input type="checkbox" :checked="p.autoSwitch.value" :disabled="!p.profilesLoaded.value" @change="p.toggleAutoSwitch()" />
             <span class="toggle-slider"></span>
             <span class="toggle-label">自动切换</span>
           </label>
@@ -520,11 +544,11 @@ async function confirmImport(): Promise<void> {
             <IconApp name="globe" class="icon-sm" />
             {{ busy.detect ? '检测中...' : '检测网络' }}
           </button>
-          <button class="btn btn-sm" @click="pickImportFile" :disabled="p.profileImporting.value" title="从分享文件导入方案（不含账号密码，需导入后自行填写）">
+          <button class="btn btn-sm" @click="pickImportFile" :disabled="!p.profilesLoaded.value || p.profileImporting.value" title="从分享文件导入方案（不含账号密码，需导入后自行填写）">
             <IconApp name="upload" class="icon-sm" />
             导入方案
           </button>
-          <button class="btn btn-sm btn-primary" @click="openEditor(null)">
+          <button class="btn btn-sm btn-primary" :disabled="!p.profilesLoaded.value" @click="openEditor(null)">
             <IconApp name="plus" class="icon-sm" />
             新建方案
           </button>
@@ -532,47 +556,46 @@ async function confirmImport(): Promise<void> {
       </div>
 
       <!-- 检测结果 -->
-      <div v-if="p.detectResult.value" class="detect-banner card" :class="p.detectResult.value.matched_profile_id ? 'matched' : 'unmatched'">
+      <div v-if="detectResult" class="detect-banner card" :class="detectedProfileName ? 'matched' : 'unmatched'">
         <div class="detect-banner-icon">
-          <IconApp :name="p.detectResult.value.matched_profile_id ? 'check-circle' : 'info'" />
+          <IconApp :name="detectedProfileName ? 'check-circle' : 'info'" />
         </div>
-        <div class="detect-banner-info">
-          <template v-if="p.detectResult.value.matched_profile_id">
-            <strong>匹配方案: {{ p.detectResult.value.matched_profile_name || p.detectResult.value.matched_profile_id }}</strong>
+        <div class="detect-banner-info" role="status">
+          <template v-if="detectResult === 'failed'">
+            <strong>网络检测失败</strong>
+            <span class="detect-details">请重新检测当前网络。</span>
           </template>
-          <template v-else><strong>未匹配到任何方案</strong></template>
-          <span class="detect-details">
-            <span v-if="p.detectResult.value.gateway_ip">网关 {{ p.detectResult.value.gateway_ip }}</span>
-            <span v-if="p.detectResult.value.gateway_ip && p.detectResult.value.ssid"> · </span>
-            <span v-if="p.detectResult.value.ssid">SSID "{{ p.detectResult.value.ssid }}"</span>
-          </span>
+          <template v-else>
+            <strong v-if="detectedProfileName">匹配方案：{{ detectedProfileName }}</strong>
+            <strong v-else-if="detectResult.gateway_ip || detectResult.ssid">未匹配到任何方案</strong>
+            <strong v-else>未读取到网络信息</strong>
+            <span class="detect-details">
+              <span>{{ detectResult.gateway_ip ? `网关 ${detectResult.gateway_ip}` : '未读取到网关' }}</span>
+              <span v-if="detectResult.ssid"> · Wi‑Fi {{ detectResult.ssid }}</span>
+              <span v-else> · {{ wifiAccessHint(detectResult) }}</span>
+              <button v-if="detectResult.can_request_wifi_access" type="button" class="btn btn-link"
+                @click="p.detectNetwork(true)">授权读取 Wi‑Fi 名称</button>
+            </span>
+          </template>
         </div>
-        <button class="btn btn-icon-only btn-sm" @click="p.detectResult.value = null" title="关闭" aria-label="关闭">
+        <button class="btn btn-icon-only btn-sm" @click="detectResult = null" title="关闭" aria-label="关闭">
           <IconApp name="close" class="icon-sm" />
         </button>
       </div>
 
-      <!-- 使用说明 -->
-      <div class="profiles-guide card">
-        <div class="profiles-guide-intro">
-          <p>配置方案适用于<strong>在多个网络环境间切换</strong>的用户。每个方案可独立配置账号、认证地址和匹配规则。</p>
-        </div>
-        <div class="profiles-guide-steps">
-          <div class="guide-step"><span class="guide-step-num">1</span><div class="guide-step-content"><strong>创建方案</strong><p>为不同网络分别创建配置方案</p></div></div>
-          <div class="guide-step-divider"></div>
-          <div class="guide-step"><span class="guide-step-num">2</span><div class="guide-step-content"><strong>设置匹配规则</strong><p>填写网关 IP 或 WiFi 名称，系统自动识别</p></div></div>
-          <div class="guide-step-divider"></div>
-          <div class="guide-step"><span class="guide-step-num">3</span><div class="guide-step-content"><strong>开启自动切换</strong><p>开启自动切换后，连接新网络时自动应用对应方案</p></div></div>
-        </div>
-      </div>
-
-      <!-- 首拉加载态：空列表可能只是「还没拉到」，先给加载态再判空（避免首屏闪「暂无配置方案」） -->
-      <div v-if="p.profilesLoading.value && !Object.keys(p.profiles.value).length" class="card">
+      <ListLoadError
+        v-if="p.profilesLoadFailed.value"
+        title="配置方案加载失败"
+        :cached="p.profilesLoaded.value"
+        :loading="p.profilesLoading.value"
+        @retry="p.fetchProfiles(true)"
+      />
+      <div v-if="!p.profilesLoaded.value && !p.profilesLoadFailed.value" class="card">
         <div class="loading-state"><div class="spinner"></div><p>正在加载方案…</p></div>
       </div>
 
       <!-- 空状态：EmptyState base 组件（样式仍出自全局 .empty-state，misc.css） -->
-      <div v-else-if="!Object.keys(p.profiles.value).length" class="card">
+      <div v-else-if="p.profilesLoaded.value && !Object.keys(p.profiles.value).length" class="card">
         <EmptyState
           icon="wifi"
           :stroke-width="1.5"
@@ -584,7 +607,7 @@ async function confirmImport(): Promise<void> {
       </div>
 
       <!-- 方案列表 -->
-      <div v-else class="profiles-list">
+      <div v-else-if="p.profilesLoaded.value" class="profiles-list">
         <div v-for="(info, pid) in p.profiles.value" :key="pid" class="profile-card" :class="{ active: p.activeProfileId.value === pid }">
           <!-- role=button + 键盘激活：卡片主体内部只有展示性 span（操作按钮在
                卡片底部独立容器），可安全承载交互语义；autoSwitch 关闭时置
@@ -637,6 +660,20 @@ async function confirmImport(): Promise<void> {
           </div>
         </div>
       </div>
+
+      <details class="profiles-guide card">
+        <summary>多网络自动切换</summary>
+        <div class="profiles-guide-intro">
+          <p>配置方案适用于<strong>在多个网络环境间切换</strong>的用户。每个方案可独立配置账号、认证地址和匹配规则。</p>
+        </div>
+        <div class="profiles-guide-steps">
+          <div class="guide-step"><span class="guide-step-num">1</span><div class="guide-step-content"><strong>创建方案</strong><p>为不同网络分别创建配置方案</p></div></div>
+          <div class="guide-step-divider"></div>
+          <div class="guide-step"><span class="guide-step-num">2</span><div class="guide-step-content"><strong>设置匹配规则</strong><p>填写网关 IP 或 WiFi 名称，系统自动识别</p></div></div>
+          <div class="guide-step-divider"></div>
+          <div class="guide-step"><span class="guide-step-num">3</span><div class="guide-step-content"><strong>开启自动切换</strong><p>开启自动切换后，连接新网络时自动应用对应方案</p></div></div>
+        </div>
+      </details>
     </template>
 
     <!-- 导入确认：先展示将导入的内容（含脚本原文）再落盘 -->

@@ -129,7 +129,7 @@ class ProfileCommandsMixin:
         """启动持久配置会话：headed 持久上下文 + 门户页 + 交互录制。
 
         params：``user_data_dir``（必需）、``portal_url``（可选，给则打开）、
-        ``record``（默认 true，非布尔拒绝）、``browser_settings``（可选，
+        ``record``（默认 true）、``click_only``（仅录一个点击）、``browser_settings``（可选，
         资源/直连/stealth 口径对齐 _start_browser）、``cancel_id``。
         返回 ``{session_id, recorded}``。
 
@@ -147,6 +147,9 @@ class ProfileCommandsMixin:
         record = params.get("record", True)
         if not isinstance(record, bool):
             raise WorkerError(Outcome.UNKNOWN_ERROR, "record 必须是布尔值")
+        click_only = params.get("click_only", False)
+        if not isinstance(click_only, bool) or (click_only and not record):
+            raise WorkerError(Outcome.UNKNOWN_ERROR, "仅录点击模式须同时启用录制")
         bs = params.get("browser_settings", {}) or {}
         cancel_id = str(params.get("cancel_id") or "")
         cancel_event = cancel_registry.register(cancel_id) if cancel_id else None
@@ -184,7 +187,7 @@ class ProfileCommandsMixin:
             user_data_dir=user_data_dir,
             portal_url=portal_url,
             record=record,
-            sink=RecorderSink(),
+            sink=RecorderSink(click_only=click_only),
         )
         try:
             _ensure_not_cancelled("浏览器启动前")
@@ -210,7 +213,9 @@ class ProfileCommandsMixin:
                 await session.context.expose_binding(
                     RECORDER_BINDING_NAME, session.sink.add_json
                 )
-                await session.context.add_init_script(build_recorder_init_script())
+                await session.context.add_init_script(
+                    build_recorder_init_script(click_only=click_only)
+                )
             # 持久上下文可能自带预开页：统一关掉，维持单活跃页语义
             for old_page in list(session.context.pages):
                 await self._safe_close(old_page, "config session pre-open page")
@@ -347,15 +352,20 @@ class ProfileCommandsMixin:
             actions = validate_auto_login_actions(raw_actions)
         except ValueError as exc:
             raise WorkerError(Outcome.UNKNOWN_ERROR, f"recorded_actions 非法: {exc}") from exc
-        # 占位符解析 + 首条 navigate 跳过都依赖 portal_url 与凭据映射：
-        # 凭据键与浏览器任务执行同名（username/password/isp/auth_url，Rust 侧
-        # build_persistent_login_params 下发），缺失时映射不注入、回放退化为
-        # 旧行为（只回放 click/change）
+        # 门户地址用于跳过重复导航，单击登录不需要注入凭据。
         replay_steps = build_replay_steps(
             actions,
             portal_url=portal_url,
             variables=build_replay_variables(params),
         )
+        optional_click = (
+            params.get("optional_click") is True
+            and len(replay_steps) == 1
+            and replay_steps[0].step_type == "click"
+        )
+        skipped_click = False
+        if optional_click:
+            replay_steps[0].timeout = 5000
         bs = params.get("browser_settings", {}) or {}
         cancel_id = str(params.get("cancel_id") or "")
         cancel_event = cancel_registry.register(cancel_id) if cancel_id else None
@@ -463,6 +473,10 @@ class ProfileCommandsMixin:
                     except WorkerError as exc:
                         if isinstance(exc, StepCancelled):
                             raise
+                        if optional_click and exc.outcome == Outcome.SELECTOR_FAILED.value:
+                            # 门户可能已凭 Cookie 放行，最终仍由 Rust 验证网络。
+                            skipped_click = True
+                            break
                         # 回放步骤失败统一归 assertion_failed（Rust 侧可重试、
                         # 不回收 Worker）：保留原始消息与动作定位
                         raise WorkerError(
@@ -471,7 +485,7 @@ class ProfileCommandsMixin:
                             f"（{actions[index]['type']} {actions[index]['selector']}）"
                             f": {exc.message}",
                         ) from exc
-                if replay_steps:
+                if replay_steps and not skipped_click:
                     # 回放后沉降：登录点击通常触发提交导航，给导航/加载留落地
                     # 窗口（best-effort，超时不判失败——成败由 Rust 网络验证兜底）
                     await self._settle_auto_login_page(session.page, step_context)
@@ -487,14 +501,16 @@ class ProfileCommandsMixin:
                 raise StepCancelled("持久自动登录已取消（完成阶段）")
             await self._teardown_profile_session(session)
             duration_ms = int((time.perf_counter() - start) * 1000)
+            executed_count = 0 if skipped_click else len(replay_steps)
+            message = "登录按钮未出现，正在验证登录状态" if skipped_click else auto_login_success_message(executed_count)
             logger.info(
                 "持久自动登录完成: actions=%d, 耗时=%dms, user_data_dir 保留挂载",
-                len(replay_steps),
+                executed_count,
                 duration_ms,
             )
             return StructuredResult(
                 outcome=Outcome.SUCCESS.value,
-                message=auto_login_success_message(len(replay_steps)),
+                message=message,
                 duration_ms=duration_ms,
             ).to_dict()
         finally:

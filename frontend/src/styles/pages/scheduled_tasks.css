@@ -6,19 +6,7 @@
    列宽规则挂在 `.scheduled-tasks-page` 下（列表态的根类），编辑态是 `tsk-editor-page`、
    不含该类，故这些列宽不会漏到编辑页。 */
 
-/* ===== 列宽（本页 8 列：名称 / 类型 / 触发 / 目标 / 超时 / 最近结果 / 启用 / 操作） =====
-   共同版式里 `tsk-col-name` 等是"三面板列表"的口径，本页列语义不同，故另起一组，
-   只复用 `tsk-col-actions`（操作列 132px 与三面板一致）。
-
-   文字列一律用百分比、只把"装不下就换行/省略号失效"的列钉成 px（类型徽标 92px、
-   启用开关 72px、操作 132px、拖拽柄 44px 走共享规则）。原因：全 px 时列宽之和
-   是常数，`table-layout: fixed` 下表格宽 = max(100%, Σ列宽)，实测 1100px 视口起
-   表格就比卡片宽（900px 视口下表格 742px 画在 596px 的卡片外，内容区出现横向滚动条），
-   而**名称列（auto）会被压到 0px**——1200px 视口下名称只剩 80px、1050px 下 2px，
-   最该看的列先消失。百分比让列跟着容器缩，px 列之和（340）永远小于容器，
-   于是名称列总能拿到剩余宽度（1440 下 239px、1100 下 130px）。
-   实测记录见各断点注释。 */
-.scheduled-tasks-page .tsk-table col.sch-col-name { width: auto; }
+/* 类别专属列：名称、排序与操作列沿用任务列表的宽度。 */
 .scheduled-tasks-page .tsk-table col.sch-col-type { width: 92px; }
 .scheduled-tasks-page .tsk-table col.sch-col-trigger { width: 12%; }
 .scheduled-tasks-page .tsk-table col.sch-col-target { width: 14%; }
@@ -81,45 +69,49 @@
 
 /* 停用的任务：文字整行弱化，但「启用」开关与操作列保持原样——
    开关本身是恢复入口，跟着变淡会让人以为点不动。 */
-.scheduled-tasks-page .tsk-table tr.is-off td:not(.sch-cell-enabled):not(.tsk-actions) {
+.scheduled-tasks-page .tsk-table tr.is-off td:not(.sch-cell-enabled):not(.tsk-actions):not(.tsk-drag-cell) {
   opacity: 0.55;
 }
 
-/* ===== 窄屏让位（共享版式只管三面板用到的列，本页的列要自己让） =====
-   `col` 与对应单元格必须成对隐藏：fixed 布局下只藏单元格会留下一条空列。
-   内容区宽 = 视口 − 侧栏(240) − 左右内边距(32×2)；768px 起侧栏收到 64px、
-   内边距 16px，故内容区反而回宽到 672。8 列在这个区间装不下，只能逐级让：
+/* 按列表宽度收起列，避免侧栏展开后任务名称被挤出。 */
+.tsk-name-sub.sch-trigger-narrow {
+  display: none;
+}
 
-   - ≤1100（内容 ~796）：藏「超时」
-   - ≤900（内容 ~596 起）：藏「类型 + 目标 + 最近结果」，并把「触发 / 最近结果」
-     钉回 px 下限——百分比在此宽度下会把「每天 08:00」压成「每天 …」
-     （12% × 594 = 71px，减内边距只剩 39px，放不下 5 字符的等宽时间）；
-     操作列也收到 96px（本页只有运行 + ⋯ 两个按钮，132px 是给三按钮的三面板留的）。
-     名称列因此保住 ~186–318px
-
-   2026-09-24 断点收敛：原为 1100 / 980 / 860 三档，其中 980 与 860 都是
-   「平板窄区」的同一个意图，且 860→768 的映射会让 768–900 这一段反而多留
-   「最近结果」（名称列掉到 90px）。现按全局断点尺（640 / 768 / 900 / 1100）
-   合并为 1100 / 900 两档：隐藏的列集在每一档都只多不少，名称列只会更宽。 */
-@media (max-width: 1100px) {
+@container task-list (max-width: 960px) {
   .scheduled-tasks-page .tsk-table col.sch-col-timeout,
-  .scheduled-tasks-page .tsk-table .sch-cell-timeout {
+  .scheduled-tasks-page .tsk-table .sch-cell-timeout,
+  .scheduled-tasks-page .tsk-table col.sch-col-type,
+  .scheduled-tasks-page .tsk-table .sch-cell-type,
+  .scheduled-tasks-page .tsk-table col.sch-col-target,
+  .scheduled-tasks-page .tsk-table .sch-cell-target {
     display: none;
   }
 }
 
-@media (max-width: 900px) {
-  .scheduled-tasks-page .tsk-table col.sch-col-type,
-  .scheduled-tasks-page .tsk-table .sch-cell-type,
-  .scheduled-tasks-page .tsk-table col.sch-col-target,
-  .scheduled-tasks-page .tsk-table .sch-cell-target,
+@container task-list (max-width: 600px) {
   .scheduled-tasks-page .tsk-table col.sch-col-result,
   .scheduled-tasks-page .tsk-table .sch-cell-result {
     display: none;
   }
 
   .scheduled-tasks-page .tsk-table col.sch-col-trigger { width: 110px; }
-  .scheduled-tasks-page .tsk-table col.tsk-col-actions { width: 96px; }
+}
+
+@container task-list (max-width: 540px) {
+  .scheduled-tasks-page .tsk-table col.sch-col-trigger,
+  .scheduled-tasks-page .tsk-table .sch-cell-trigger {
+    display: none;
+  }
+
+  .scheduled-tasks-page .tsk-table col.sch-col-enabled { width: 50px; }
+
+  .scheduled-tasks-page .tsk-table .sch-cell-enabled { padding-inline: 3px; }
+
+  .sch-cell-enabled .toggle-row { gap: 0; }
+
+  .tsk-name-sub.sch-description { display: none; }
+  .tsk-name-sub.sch-trigger-narrow { display: block; }
 }
 
 /* ===== 编辑态（二级页）=====

@@ -48,6 +48,7 @@ const scheduledTasks = ref<ScheduledTask[]>([]);
 const scheduledLoaded = ref(false);
 /** 列表拉取是否在途：供面板区分「正在加载」与「确实为空」两种空态（配合 scheduledLoaded 消费） */
 const scheduledLoading = ref(false);
+const scheduledLoadFailed = ref(false);
 /** 正在编辑的定时任务草稿（null = 列表态） */
 const scheduledTaskDraft = ref<ScheduledTaskDraft | null>(null);
 
@@ -90,14 +91,15 @@ async function loadScheduledTasks(force = false): Promise<void> {
   try {
     const data = await scheduledTasksApi.list();
     if (mine !== loadEpoch) return; // 过期快照：丢弃
-    if (Array.isArray(data)) {
-      scheduledTasks.value.splice(0, scheduledTasks.value.length, ...data);
-      scheduledLoaded.value = true;
-    }
+    if (!Array.isArray(data)) throw new Error("定时任务列表响应格式错误");
+    scheduledTasks.value.splice(0, scheduledTasks.value.length, ...data);
+    scheduledLoaded.value = true;
+    scheduledLoadFailed.value = false;
     fetchGuard.markSuccess();
     loadFail.trackRecovery();
   } catch (e) {
     if (mine !== loadEpoch) return;
+    scheduledLoadFailed.value = true;
     frontendLogger.error("scheduler", "加载定时任务失败", e);
     if (loadFail.trackFailure()) {
       toastOnly(false, extractApiError(e, "加载定时任务失败"));
@@ -106,6 +108,12 @@ async function loadScheduledTasks(force = false): Promise<void> {
     // 过期拉取（已被新的一发接管）不动标志，由最新一发负责复位
     if (mine === loadEpoch) scheduledLoading.value = false;
   }
+}
+
+/** 保存列表顺序，并用最新拉取接管在途的执行结果刷新。 */
+async function saveScheduledOrder(ids: string[]): Promise<void> {
+  await scheduledTasksApi.order(ids);
+  await loadScheduledTasks(true);
 }
 
 /**
@@ -206,9 +214,10 @@ function clearScheduledDraft(): void {
 }
 
 /** 关闭编辑器：在途 debounce 立即落盘（「退出即生效」承诺） */
-async function closeScheduledTaskEditor(): Promise<void> {
-  await autosave.flush("close");
+async function closeScheduledTaskEditor(): Promise<boolean> {
+  if (!await autosave.flush("close")) return false;
   clearScheduledDraft();
+  return true;
 }
 
 /**
@@ -408,9 +417,13 @@ export function useScheduledTasks() {
     scheduledTasks,
     scheduledLoaded,
     scheduledLoading,
+    scheduledLoadFailed,
     scheduledTaskDraft,
     isNewScheduledDraft,
     autosaveState: autosave.autosaveState,
+    autosaveDisplayState: autosave.displayState,
+    retrySave: autosave.retry,
+    hasUnsavedChanges: autosave.hasUnsavedChanges,
     draftGapsNow,
     scheduledTaskHistory,
     scheduledTaskHistoryLoading,
@@ -418,6 +431,7 @@ export function useScheduledTasks() {
     runningIds,
     togglingIds,
     loadScheduledTasks,
+    saveScheduledOrder,
     showScheduledTaskEditor,
     createScheduledDraft,
     closeScheduledTaskEditor,

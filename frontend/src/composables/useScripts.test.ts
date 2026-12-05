@@ -203,6 +203,32 @@ describe("useScripts 新建脚本的 ID 确认", () => {
     }
   });
 
+  it("切换脚本后，迟到的迁移回执只清理该次提交对应的旧文件", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = useScripts();
+      scriptsApiMock.get.mockResolvedValueOnce(serverScript({ id: "campus.login" }));
+      scriptsApiMock.get.mockResolvedValueOnce(serverScript({ id: "other.login" }));
+      let resolveSave!: () => void;
+      scriptsApiMock.save.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveSave = () => resolve({ message: "保存成功" });
+      }));
+      await s.showScriptEditor("campus.login");
+      s.editingTask.value!.id = "campus_login";
+      s.commitScriptId();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scriptsApiMock.save.mock.calls[0]?.[0]).toBe("campus_login");
+
+      await s.showScriptEditor("other.login");
+      resolveSave();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scriptsApiMock.delete.mock.calls).toEqual([["campus.login"]]);
+      expect(s.legacyMigrationId.value).toBe("other.login");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("迁移目标 ID 已存在时拒绝覆盖，保留旧文件", async () => {
     vi.useFakeTimers();
     try {

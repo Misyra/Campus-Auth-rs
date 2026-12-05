@@ -468,15 +468,20 @@ describe("TaskRecordingDialog", () => {
     expect(rec.phase.value).toBe("select");
   });
 
-  it("放弃录制 stop 非 409 失败：失败提示走全局 toast（弹窗关闭后仍可见），不写就地 errorMsg", async () => {
+  it("放弃失败时留在录制页，关闭失败仍可对原会话重试", async () => {
+    const stopUrls: string[] = [];
     stubFetch((url) => {
       if (url.includes("/config-session/start")) {
         return Promise.resolve(jsonResponse({ data: { started: true } }));
       }
       if (url.includes("/config-session/stop")) {
-        return Promise.resolve(
-          jsonResponse({ error: { code: "INTERNAL", message: "结算异常" } }, { status: 500 }),
-        );
+        stopUrls.push(url);
+        if (stopUrls.length <= 2) {
+          return Promise.resolve(
+            jsonResponse({ error: { code: "INTERNAL", message: "结算异常" } }, { status: 500 }),
+          );
+        }
+        return Promise.resolve(jsonResponse({ data: { recorded_count: 0, truncated: false } }));
       }
       return Promise.reject(new Error(`unexpected url: ${url}`));
     });
@@ -490,11 +495,21 @@ describe("TaskRecordingDialog", () => {
     click("record-abandon");
     await settle();
 
-    // 失败结论经全局 toast 透出（requestClose 路径下弹窗随即关闭，就地提示无人可见）；
-    // 后端 message 优先展示（extractApiError 语义），无 message 时才用「浏览器可能仍未关闭」兜底
-    expect(useToast().toast.message).toContain("结算异常");
-    expect(useToast().toast.success).toBe(false);
-    // 不写就地 errorMsg：回到选方案阶段，role=alert 区域不出现
+    expect(rec.phase.value).toBe("recording");
+    expect(document.querySelector('[data-testid="record-error"]')?.textContent).toContain("结算异常");
+
+    const closing = rec.requestClose();
+    await flush();
+    useConfirm().resolveConfirm(true);
+    await closing;
+    expect(rec.open.value).toBe(true);
+    expect(rec.phase.value).toBe("recording");
+
+    click("record-abandon");
+    await settle();
+    expect(stopUrls).toHaveLength(3);
+    expect(new Set(stopUrls).size).toBe(1);
+    expect(stopUrls[0]).toContain("/profiles/dorm/config-session/stop?discard=true");
     expect(rec.phase.value).toBe("select");
     expect(document.querySelector('[data-testid="record-error"]')).toBeNull();
   });

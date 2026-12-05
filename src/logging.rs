@@ -6,8 +6,11 @@
 //! 而非事件时间）、非标准行静默降级 INFO 这一类正确性缺陷，且每条日志
 //! 省一次序列化 + 解析。
 
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 
@@ -270,67 +273,170 @@ pub fn reload_log_level(level: &str) {
 // 文件保留清理
 // ============================================================
 
-/// 判定日志文件是否为「当前活跃」文件（writer 正持有，不参与任何删除）
-///
-/// `tracing_appender::rolling::daily` 的实际命名是 `app.log.YYYY-MM-DD`——不存在
-/// 裸 `app.log`，旧实现以 `name == "app.log"` 判活跃是死代码，导致当天的
-/// `app.log.<今天>` 被当作轮转文件，可能被过期清理/配额清理误删（Windows 下
-/// 因句柄锁删除失败静默跳过，Unix 下会真删掉正在写入的文件）。
-///
-/// 判定规则：
-/// - 裸 `app.log`（历史非轮转实现可能遗留，无法排除仍被写入）视为活跃；
-/// - `app.log.<日期>` 的日期后缀 == 今天本地日期视为活跃；
-/// - 日期后缀解析失败（如手工改名的文件）回退 mtime 距今 < 24h 判活跃，
-///   偏保守方向：宁可少删，不可误删正在写入的日志。
-fn is_active_log_file(name: &str, modified: std::time::SystemTime) -> bool {
+/// 本次进程在一个日志文件内追加的范围。
+#[derive(Clone)]
+pub(crate) struct SessionLogFile {
+    /// 写入目标路径。
+    pub path: PathBuf,
+    /// 本次进程开始写入的位置。
+    pub start_offset: u64,
+    /// 轮转前的文件长度，当前文件读到请求时的结尾。
+    pub end_offset: Option<u64>,
+}
+
+// 按打开顺序记录仍存在的写入目标。末尾是当前文件，清理与轮转共享这把锁。
+static SESSION_LOG_FILES: Mutex<Vec<SessionLogFile>> = Mutex::new(Vec::new());
+
+/// 按日志正文使用的本地日期命名。写入交给现有的后台队列。
+struct DailyLogWriter {
+    dir: PathBuf,
+    last_rotation_attempt: chrono::NaiveDate,
+    file: File,
+}
+
+impl DailyLogWriter {
+    fn open(dir: &Path, date: chrono::NaiveDate) -> io::Result<Self> {
+        let mut files = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let path = dir.join(format!("app.log.{date}"));
+        // 先排除已被清理的文件，避免同名文件重新创建后复用已失效的范围。
+        files.retain(|entry| entry.path.is_file());
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let start_offset = file.metadata()?.len();
+        // 时间被调回时同一文件可能再次打开。记住每段的边界，以实际写入顺序读取。
+        if let Some(entry) = files.last_mut().filter(|entry| entry.end_offset.is_none()) {
+            let length =
+                std::fs::metadata(&entry.path).map_or(entry.start_offset, |meta| meta.len());
+            entry.end_offset = Some(length);
+        }
+        files.push(SessionLogFile {
+            path,
+            start_offset,
+            end_offset: None,
+        });
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            last_rotation_attempt: date,
+            file,
+        })
+    }
+
+    fn rotate(&mut self, date: chrono::NaiveDate) {
+        if self.last_rotation_attempt == date {
+            return;
+        }
+        // 新文件打不开时，继续写当前文件。次日再尝试，避免每条日志都触发相同的错误。
+        self.last_rotation_attempt = date;
+        match Self::open(&self.dir, date) {
+            Ok(writer) => *self = writer,
+            Err(error) => eprintln!("无法轮转日志文件: {error}"),
+        }
+    }
+}
+
+impl Write for DailyLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.rotate(chrono::Local::now().date_naive());
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// 返回当前写入文件。文件日志未启用时，读取最近一次保留的日志文件。
+pub(crate) fn latest_log_file(logs_dir: &Path) -> Option<PathBuf> {
+    let files = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = files
+        .last()
+        .filter(|entry| entry.path.parent() == Some(logs_dir))
+    {
+        return Some(entry.path.clone());
+    }
+    drop(files);
+    std::fs::read_dir(logs_dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("app.log"))
+        })
+        .max_by_key(|entry| entry.file_name())
+        .map(|entry| entry.path())
+}
+
+/// 返回当前运行写过的日志文件，从当前目标到最早写入的文件排列。
+pub(crate) fn session_log_files(logs_dir: &Path) -> Vec<SessionLogFile> {
+    SESSION_LOG_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .filter(|entry| entry.path.parent() == Some(logs_dir))
+        .cloned()
+        .collect()
+}
+
+/// 启动时保留本地当天文件以供追加，历史裸文件与近期异常后缀文件继续保守处理。
+fn should_keep_log_file(
+    name: &str,
+    modified: SystemTime,
+    now: SystemTime,
+    today: chrono::NaiveDate,
+) -> bool {
     if name == "app.log" {
         return true;
     }
     let Some(date_part) = name.strip_prefix("app.log.") else {
         return false;
     };
-    if chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d").is_ok() {
-        // 后缀是合法日期：与今天本地日期比对（与 appender 轮转粒度一致的本地时区口径）
-        return date_part == chrono::Local::now().format("%Y-%m-%d").to_string();
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
+        return date == today;
     }
     // 解析失败回退：mtime 距今不足 24h 视为仍可能活跃
-    modified
-        .elapsed()
-        .map(|age| age < std::time::Duration::from_secs(86_400))
-        .unwrap_or(false)
+    now.duration_since(modified)
+        .is_ok_and(|age| age < Duration::from_secs(86_400))
 }
 
 /// 清理过期日志文件（每日兜底任务的入口；启动时的首次清理在 `init_logging` 内）
 pub fn cleanup_expired_logs(base_path: &Path, retention_days: u32) {
     let logs_dir = crate::utils::paths::logs_dir(base_path);
-    cleanup_old_logs(&logs_dir, retention_days, LOG_TOTAL_QUOTA_BYTES);
+    cleanup_old_logs(
+        &logs_dir,
+        retention_days,
+        LOG_TOTAL_QUOTA_BYTES,
+        SystemTime::now(),
+    );
 }
 
 /// 日志总配额兜底（COR-9，软上限）：`app.log*` 文件总字节数超过该值时
 /// 从最旧的轮转文件删起，尽量压回预算。
 ///
-/// 软配额而非硬上限：当日活跃 `app.log` 被 writer 持有，Windows 下无法
-/// 删除或截断，极端日志量单日仍可能突破预算；隔天轮转后由本配额回收。
+/// 软配额优先保留正在写入的日志，极端日志量单日可突破预算，轮转后由本配额回收。
 const LOG_TOTAL_QUOTA_BYTES: u64 = 200 * 1024 * 1024;
 
 /// 删除 logs/ 目录下超过保留天数或超出总配额的旧日志文件
 ///
 /// 保留天数优先：仅删除修改时间早于 cutoff 的 `app.log*` 轮转文件，跳过当前
-/// 正在写入的活跃文件（判定见 [`is_active_log_file`]；`tracing_appender::rolling::daily`
-/// 实际生成 `app.log.YYYY-MM-DD`，当天的文件由活跃判定保护，不落入删除集合）；
+/// 正在写入的活跃文件与本地当天文件；
 /// 随后执行总配额兜底，从最旧文件删起，删除失败（Windows 句柄锁等）跳过继续。
 /// `quota_bytes` 参数化以便测试注入小配额。
 ///
-/// `retention_days == 0` 语义：仅保留当天活跃文件，其余全删（cutoff = now）。
+/// `retention_days == 0` 时清理未受保护且早于当前时刻的文件。
 /// 前端设置项限定了 min 1（`configRanges.ts`），该值仅可能来自手工编辑配置，
 /// 后端按上述口径兜底而非报错。
-fn cleanup_old_logs(logs_dir: &Path, retention_days: u32, quota_bytes: u64) {
+fn cleanup_old_logs(logs_dir: &Path, retention_days: u32, quota_bytes: u64, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         tracing::warn!("读取日志目录失败，跳过过期日志清理");
         return;
     };
-    let cutoff = std::time::SystemTime::now()
-        - std::time::Duration::from_secs(u64::from(retention_days) * 86_400);
+    let cutoff = now.checked_sub(Duration::from_secs(u64::from(retention_days) * 86_400));
+    let today = chrono::DateTime::<chrono::Local>::from(now).date_naive();
+    // 扫描与删除期间暂停轮转，避免扫描后进程将待删除文件选作写入目标。
+    let files = SESSION_LOG_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    let active = files.last().map(|entry| &entry.path);
     // 一次目录扫描同时服务保留天数与总配额两条清理路径
     let mut rotated: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
     let mut active_size = 0u64;
@@ -347,7 +453,7 @@ fn cleanup_old_logs(logs_dir: &Path, retention_days: u32, quota_bytes: u64) {
             continue;
         };
         let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if is_active_log_file(name, modified) {
+        if active == Some(&path) || should_keep_log_file(name, modified, now, today) {
             // 活跃文件被 writer 持有，只参与配额计算，不参与删除
             active_size = active_size.saturating_add(meta.len());
         } else {
@@ -358,7 +464,7 @@ fn cleanup_old_logs(logs_dir: &Path, retention_days: u32, quota_bytes: u64) {
     // 第一步：保留天数清理
     let mut removed = 0usize;
     rotated.retain(|(path, _, modified)| {
-        if *modified < cutoff {
+        if cutoff.is_some_and(|cutoff| *modified < cutoff) {
             match std::fs::remove_file(path) {
                 Ok(()) => {
                     removed += 1;
@@ -523,12 +629,17 @@ pub fn init_logging(
         tracing::warn!("创建日志目录失败: {e}");
     }
 
-    // 会话起始时间：与 LocalTimer 同格式，供 /api/logs 过滤历史运行日志
+    // 会话起始时间与控制台时间戳使用相同格式。
     let _ = SESSION_STARTED_AT.set(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
     // 启动时清理过期日志：按传入的 logging.retention_days 保留，
     // 删除超过保留天数的旧轮转文件，避免日志无限累积（对齐原项目 loguru retention）。
-    cleanup_old_logs(&logs_dir, retention_days, LOG_TOTAL_QUOTA_BYTES);
+    cleanup_old_logs(
+        &logs_dir,
+        retention_days,
+        LOG_TOTAL_QUOTA_BYTES,
+        SystemTime::now(),
+    );
 
     // 动态 filter：三个 layer 共享同一 SharedTargets（热更新入口见 reload_log_level）。
     let shared = SharedTargets::build(log_level);
@@ -545,9 +656,14 @@ pub fn init_logging(
         .with_filter(shared.clone());
 
     // 文件层：JSON 格式按日轮转；关闭时整体跳过（`registry().with(Option<Layer>)` 合法）
-    let file_appender = file_enabled
-        .then(|| tracing_appender::rolling::daily(&logs_dir, "app.log"))
-        .map(build_file_log_writer);
+    let file_appender = if file_enabled {
+        DailyLogWriter::open(&logs_dir, chrono::Local::now().date_naive())
+            .map(build_file_log_writer)
+            .inspect_err(|error| eprintln!("无法打开日志文件: {error}"))
+            .ok()
+    } else {
+        None
+    };
     if let Some((writer, _)) = &file_appender {
         let _ = FILE_LOG_ERROR_COUNTER.set(writer.error_counter());
     }
@@ -842,7 +958,7 @@ mod tests {
         }
 
         // 配额 250B：总量 400B → 删最旧两个（200B）→ 剩 200B ≤ 250B 停止
-        cleanup_old_logs(dir, 365, 250);
+        cleanup_old_logs(dir, 365, 250, SystemTime::now());
 
         assert!(!dir.join("app.log.2026-01-01").exists(), "最旧的应先删");
         assert!(!dir.join("app.log.2026-01-02").exists(), "次旧的应删除");
@@ -855,14 +971,12 @@ mod tests {
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400))
             .unwrap();
-        cleanup_old_logs(dir, 1, u64::MAX);
+        cleanup_old_logs(dir, 1, u64::MAX, SystemTime::now());
         assert!(!p.exists(), "超期文件按天数删除");
         assert!(dir.join("app.log.2026-01-03").exists(), "未过期文件不动");
     }
 
-    /// 活跃文件判定：当天的 `app.log.<今天>` 必须受保护（tracing-appender daily
-    /// 不生成裸 `app.log`，旧实现 `name == "app.log"` 是死代码，当天文件会被
-    /// 过期清理误删——Unix 下会删掉正在写入的文件）
+    /// 启动清理保留当天文件，供同一天再次启动时追加。
     #[test]
     fn test_cleanup_keeps_today_active_file() {
         use std::time::{Duration, SystemTime};
@@ -871,28 +985,30 @@ mod tests {
         let dir = tmp.path();
         // 当天活跃文件：mtime 设为 23 小时前（当天凌晨写入的场景），retention=0
         // 的 cutoff = now 也会命中它，必须靠活跃判定保护
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now = SystemTime::now();
+        let today = chrono::DateTime::<chrono::Local>::from(now).date_naive();
         let p = dir.join(format!("app.log.{today}"));
         std::fs::write(&p, b"active").unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-        f.set_modified(SystemTime::now() - Duration::from_secs(23 * 3600))
+        f.set_modified(now - Duration::from_secs(23 * 3600))
             .unwrap();
         // 昨天的文件：retention=0 下应删除
-        let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
-            .format("%Y-%m-%d")
-            .to_string();
+        let yesterday = today.pred_opt().unwrap();
         let py = dir.join(format!("app.log.{yesterday}"));
-        std::fs::write(&py, b"old").unwrap();
+        File::create(&py)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(1))
+            .unwrap();
 
         // retention = 0：仅保留当天活跃文件
-        cleanup_old_logs(dir, 0, u64::MAX);
+        cleanup_old_logs(dir, 0, u64::MAX, now);
         assert!(p.exists(), "当天活跃文件不应被删除");
         assert!(!py.exists(), "昨天文件应被删除");
 
         // 裸 app.log（历史遗留）同样视为活跃不删
         let bare = dir.join("app.log");
         std::fs::write(&bare, b"bare").unwrap();
-        cleanup_old_logs(dir, 0, u64::MAX);
+        cleanup_old_logs(dir, 0, u64::MAX, now);
         assert!(bare.exists(), "裸 app.log 应视为活跃不删");
     }
 
@@ -919,9 +1035,48 @@ mod tests {
             .unwrap();
 
         // retention=365（按天不过期）+ 100B 配额：总量远超配额，从最旧轮转文件删起
-        cleanup_old_logs(dir, 365, 100);
+        cleanup_old_logs(dir, 365, 100, SystemTime::now());
         assert!(recent.exists(), "非法后缀 + 近期 mtime 应保守判活跃");
         assert!(!stale.exists(), "非法后缀 + 陈旧 mtime 应被配额清理删除");
+    }
+
+    /// 清理跨日时仍保护原写入目标，仪表盘也优先读取实际写入的文件。
+    #[test]
+    fn test_midnight_cleanup_follows_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = SystemTime::now();
+        let today = chrono::DateTime::<chrono::Local>::from(now).date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        let previous = dir.join(format!("app.log.{yesterday}"));
+        let current = dir.join(format!("app.log.{today}"));
+        let mut writer = DailyLogWriter::open(dir, yesterday).unwrap();
+        writer.file.write_all(b"midnight").unwrap();
+        writer
+            .file
+            .set_modified(now - Duration::from_secs(2 * 86_400))
+            .unwrap();
+        std::fs::write(&current, b"earlier run\n").unwrap();
+
+        cleanup_old_logs(dir, 1, u64::MAX, now);
+        cleanup_old_logs(dir, 365, 0, now);
+        assert_eq!(std::fs::read(&previous).unwrap(), b"midnight");
+        assert_eq!(latest_log_file(dir).as_deref(), Some(previous.as_path()));
+
+        writer.rotate(today);
+        writer.file.write_all(b"resumed\n").unwrap();
+        let retained = session_log_files(dir);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].path, current);
+        assert_eq!(retained[0].start_offset, b"earlier run\n".len() as u64);
+        assert_eq!(retained[0].end_offset, None);
+        assert_eq!(retained[1].path, previous);
+        assert_eq!(retained[1].start_offset, 0);
+        assert_eq!(retained[1].end_offset, Some(b"midnight".len() as u64));
+        cleanup_old_logs(dir, 1, 0, now);
+        assert!(!previous.exists());
+        assert_eq!(latest_log_file(dir).as_deref(), Some(current.as_path()));
+        assert_eq!(std::fs::read(current).unwrap(), b"earlier run\nresumed\n");
     }
 
     /// retention 配置防回绕：u64 → u32 直接 `as` 截断会把 2^32+n 变成 n，

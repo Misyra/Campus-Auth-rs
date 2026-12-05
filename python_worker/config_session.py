@@ -140,6 +140,7 @@ _RECORDER_JS_TEMPLATE = r"""
   // 安装的 binding 立即可用
   const BINDING_NAME = "__BINDING_NAME__";
   const DELETE_TYPE = "__DELETE_TYPE__";
+  const CLICK_ONLY = __CLICK_ONLY__;
   const MAX_ACTIONS = __MAX_ACTIONS__;
   const DEDUP_MS = __DEDUP_MS__;
   const TEXT_MAX = __TEXT_MAX__;
@@ -237,6 +238,7 @@ _RECORDER_JS_TEMPLATE = r"""
     for (let i = 0; i < STRATEGIES.length; i++) {
       const s = STRATEGIES[i];
       if (s === "text" && !allowText) continue;
+      if (s === "data" && CLICK_ONLY) continue;
       const fn = TRY[s];
       if (typeof fn !== "function") continue;
       const hit = fn(el);
@@ -345,7 +347,7 @@ _RECORDER_JS_TEMPLATE = r"""
   let truncSent = false;
 
   const send = (type, el, value) => {
-    const sel = selectorFor(el, type === "click");
+    const sel = selectorFor(el, type === "click" && !CLICK_ONLY);
     const now = Date.now();
     // 防抖/去重：同一元素（同 type + 同 selector）DEDUP_MS 内重复事件只记一次；
     // fill/change 均为值携带型，不走窗口丢弃——change 键盘连选（方向键逐项
@@ -567,65 +569,67 @@ _RECORDER_JS_TEMPLATE = r"""
     });
   };
 
-  // 捕获范围：<select> 的 change（ISP 选择类）+ 按钮/提交类点击 + 文本输入
-  document.addEventListener("change", (ev) => {
-    const el = realTarget(ev);
-    if (!el) return;
-    if (inPanel(el)) return;  // 面板自防：面板内目标绝不录入
-    if (el.tagName === "SELECT") {
-      // 空值选项（占位项 <option value="">）不上报，与 fill 空值口径一致：
-      // 空串既无回放意义，落盘还会让整段录制在回放校验阶段整体拒跑
-      if (el.value === "") return;
-      // 录序保持：select 的 change 常依赖此前的账号输入（「按账号动态生成
-      // ISP 选项」门户），change 前进行中的 fill 先结算落序，否则录序变成
-      // change 先于 fill，回放时选项尚未生成
-      flushFill();
-      send("change", el, el.value);
-      return;
-    }
-    // 文本框 change（值变过的框失焦时触发）是输入结算点之一：blur 已先行
-    // 结算，此处幂等兜底
-    if (pendingFill && pendingFill.el === el) flushFill();
-  }, true);
-  document.addEventListener("input", (ev) => {
-    const el = realTarget(ev);
-    if (inPanel(el)) return;  // 面板自防：fill 管道忽略面板内目标
-    if (!isTextField(el)) return;
-    const value = fillValueFor(el);
-    if (pendingFill && pendingFill.el === el) {
-      // 同一输入会话：只更新最终值并顺延空闲窗口（DEDUP_MS 内取最终值）
-      pendingFill.value = value;
-      if (pendingFill.panelEntry) pendingFill.panelEntry.value = value;
-      clearTimeout(pendingFill.timer);
-      pendingFill.timer = setTimeout(flushFill, DEDUP_MS);
-      return;
-    }
-    flushFill();  // 换目标：先结算上一个输入会话
-    // 待结算 fill 同步入面板（未上报态）：防抖窗口内可当场删除——直接清
-    // 页面缓冲，无需控制事件（尚未上报给汇聚器）
-    const panelEntry = {
-      pending: true, type: "fill",
-      selector: selectorFor(el, false).selector, value: value, ts: 0,
-    };
-    pendingFill = {
-      el: el, value: value, timer: setTimeout(flushFill, DEDUP_MS),
-      panelEntry: panelEntry,
-    };
-    pageSteps.push(panelEntry);
-    renderPanel();
-  }, true);
-  document.addEventListener("blur", (ev) => {
-    const el = realTarget(ev);
-    if (inPanel(el)) return;  // 面板自防（blur 不冒泡，防御性统一拦截）
-    if (pendingFill && pendingFill.el === el) flushFill();
-  }, true);
-  document.addEventListener("keydown", (ev) => {
-    // 回车是门户主流提交方式：表单提交后文档随导航销毁，blur/空闲定时器都
-    // 来不及结算，必须在导航开始前把待结算 fill 推出去；面板内按键（如键盘
-    // 激活删除按钮）不是门户表单提交，不结算
-    if (inPanel(realTarget(ev))) return;
-    if (pendingFill && ev.key === "Enter") flushFill();
-  }, true);
+  // 仅点击模式不安装任何读取输入值的监听器。
+  if (!CLICK_ONLY) {
+    document.addEventListener("change", (ev) => {
+      const el = realTarget(ev);
+      if (!el) return;
+      if (inPanel(el)) return;  // 面板自防：面板内目标绝不录入
+      if (el.tagName === "SELECT") {
+        // 空值选项（占位项 <option value="">）不上报，与 fill 空值口径一致：
+        // 空串既无回放意义，落盘还会让整段录制在回放校验阶段整体拒跑
+        if (el.value === "") return;
+        // 录序保持：select 的 change 常依赖此前的账号输入（「按账号动态生成
+        // ISP 选项」门户），change 前进行中的 fill 先结算落序，否则录序变成
+        // change 先于 fill，回放时选项尚未生成
+        flushFill();
+        send("change", el, el.value);
+        return;
+      }
+      // 文本框 change（值变过的框失焦时触发）是输入结算点之一：blur 已先行
+      // 结算，此处幂等兜底
+      if (pendingFill && pendingFill.el === el) flushFill();
+    }, true);
+    document.addEventListener("input", (ev) => {
+      const el = realTarget(ev);
+      if (inPanel(el)) return;  // 面板自防：fill 管道忽略面板内目标
+      if (!isTextField(el)) return;
+      const value = fillValueFor(el);
+      if (pendingFill && pendingFill.el === el) {
+        // 同一输入会话：只更新最终值并顺延空闲窗口（DEDUP_MS 内取最终值）
+        pendingFill.value = value;
+        if (pendingFill.panelEntry) pendingFill.panelEntry.value = value;
+        clearTimeout(pendingFill.timer);
+        pendingFill.timer = setTimeout(flushFill, DEDUP_MS);
+        return;
+      }
+      flushFill();  // 换目标：先结算上一个输入会话
+      // 待结算 fill 同步入面板（未上报态）：防抖窗口内可当场删除——直接清
+      // 页面缓冲，无需控制事件（尚未上报给汇聚器）
+      const panelEntry = {
+        pending: true, type: "fill",
+        selector: selectorFor(el, false).selector, value: value, ts: 0,
+      };
+      pendingFill = {
+        el: el, value: value, timer: setTimeout(flushFill, DEDUP_MS),
+        panelEntry: panelEntry,
+      };
+      pageSteps.push(panelEntry);
+      renderPanel();
+    }, true);
+    document.addEventListener("blur", (ev) => {
+      const el = realTarget(ev);
+      if (inPanel(el)) return;  // 面板自防（blur 不冒泡，防御性统一拦截）
+      if (pendingFill && pendingFill.el === el) flushFill();
+    }, true);
+    document.addEventListener("keydown", (ev) => {
+      // 回车是门户主流提交方式：表单提交后文档随导航销毁，blur/空闲定时器都
+      // 来不及结算，必须在导航开始前把待结算 fill 推出去；面板内按键（如键盘
+      // 激活删除按钮）不是门户表单提交，不结算
+      if (inPanel(realTarget(ev))) return;
+      if (pendingFill && ev.key === "Enter") flushFill();
+    }, true);
+  }
   document.addEventListener("click", (ev) => {
     // 面板自防：面板内点击（含删除按钮）绝不录入，也不结算输入会话
     if (inPanel(realTarget(ev))) return;
@@ -637,7 +641,8 @@ _RECORDER_JS_TEMPLATE = r"""
     flushFill();
     const t = realTarget(ev);
     const el = t && t.closest
-      ? t.closest("button, [type=submit], input[type=submit], [role=button]")
+      ? (CLICK_ONLY ? t.closest("button, input[type=submit], input[type=button], [role=button], a[href]")
+                    : t.closest("button, [type=submit], input[type=submit], [role=button]"))
       : null;
     if (!el) return;
     send("click", el, undefined);
@@ -645,7 +650,7 @@ _RECORDER_JS_TEMPLATE = r"""
   // pagehide 兜底：导航/关闭销毁文档前结算未决 fill——click/blur/Enter 都
   // 没赶上的场景（表单 target 提交、脚本 location 跳转）最后一线；binding
   // 消息能否赶在文档销毁前送达属 best-effort，能救回一段是一段
-  window.addEventListener("pagehide", () => { flushFill(); });
+  if (!CLICK_ONLY) window.addEventListener("pagehide", () => { flushFill(); });
 
   // ── 面板装配（主框架）：先于任何用户交互，但 init script 执行时点早于文档
   // 元素创建（body 与 documentElement 均可能为 null，appendChild 直接抛错会
@@ -661,7 +666,15 @@ _RECORDER_JS_TEMPLATE = r"""
   // 与 about:blank（new_page 的初始文档，非用户导航）不上报；selector 恒为
   // 空串——Rust RecordedAction 契约 type/selector/strategy/ts 恒存在、value
   // 可选，navigate 的回放本体是 value；回放侧跳过与门户地址相同的首条
-  if (window.top === window && location.href !== "about:blank") {
+  if (CLICK_ONLY && window.top === window && location.href !== "about:blank") {
+    // 导航后同步已录点击，不发送当前页面地址。
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => report({}), { once: true });
+    } else {
+      report({});
+    }
+  }
+  if (!CLICK_ONLY && window.top === window && location.href !== "about:blank") {
     if (sent < MAX_ACTIONS) {
       sent++;
       const navTs = Date.now();
@@ -697,12 +710,13 @@ _RECORDER_JS_TEMPLATE = r"""
 """
 
 
-def build_recorder_init_script() -> str:
+def build_recorder_init_script(*, click_only: bool = False) -> str:
     """构造录制器 init 脚本：Python 常量注入 JS 模板（两端常量单一事实源）。"""
     script = _RECORDER_JS_TEMPLATE
     replacements = {
         "__BINDING_NAME__": RECORDER_BINDING_NAME,
         "__DELETE_TYPE__": RECORDER_DELETE_ACTION_TYPE,
+        "__CLICK_ONLY__": json.dumps(click_only),
         "__MAX_ACTIONS__": str(RECORDER_MAX_ACTIONS),
         "__DEDUP_MS__": str(RECORDER_DEDUP_MS),
         "__TEXT_MAX__": str(RECORDER_TEXT_MAX_CHARS),
@@ -753,9 +767,11 @@ class RecorderSink:
         *,
         max_actions: int = RECORDER_MAX_ACTIONS,
         dedup_ms: int = RECORDER_DEDUP_MS,
+        click_only: bool = False,
     ) -> None:
         self._max_actions = max_actions
         self._dedup_ms = dedup_ms
+        self._click_only = click_only
         self._actions: list[dict] = []
         self._truncated = False
         self._last_key: tuple[str, str, str | None] | None = None
@@ -779,6 +795,9 @@ class RecorderSink:
             # 面板单步删除控制事件：按身份删除已累计动作，控制事件本身绝不
             # 进 recorded_actions 输出
             self._delete_recorded(payload)
+            return self.recorded_actions()
+        # 点击录制只保留一个目标，删除后才可重新选择。
+        if self._click_only and (action_type != "click" or self._actions):
             return self.recorded_actions()
         if action_type not in ("click", "change", "fill", "navigate"):
             return self.recorded_actions()

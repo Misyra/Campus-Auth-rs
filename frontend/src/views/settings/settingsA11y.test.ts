@@ -204,14 +204,16 @@ describe("设置分区导航（tab 条行为锁定）", () => {
     expect(button![0]).toContain(':disabled="searchResult.hiddenSectionIds.has(section.id)"');
   });
 
-  it("程序性滚动期间 scrollspy 暂停写入（P3-30）：锚定非空时交叉/触底均早退", () => {
-    expect(settingsView.match(/if \(anchoredSection\) return;/g)?.length).toBeGreaterThanOrEqual(2);
-    // 解除锚定时按当前视口补正一次高亮，不等下一次交叉变化
-    expect(settingsView).toMatch(/function releaseAnchor[\s\S]*?pickBestIntersecting\(\)/);
+  it("只展示选中的分区，并保留已访问面板的状态", () => {
+    expect(settingsView).toContain('v-if="visitedSections.has(section.id)"');
+    expect(settingsView).toContain('v-show="activeSection === section.id"');
+    expect(settingsView).toContain(`:aria-current="activeSection === section.id ? 'page' : undefined"`);
   });
 
-  it("active 变化把当前 tab 滚入条内视野（P3-31，窄屏横向滚动条）", () => {
+  it("导航条横向滚动与正文定位独立", () => {
     expect(settingsView).toContain('ref="tabsNav"');
-    expect(settingsView).toMatch(/watch\(activeSection[\s\S]*?scrollIntoView/);
+    const scrollNav = settingsView.match(/const nav = tabsNav.value;[\s\S]*?const form = settingsForm.value;/);
+    expect(scrollNav?.[0]).toContain("nav.scrollLeft =");
+    expect(scrollNav?.[0]).not.toContain("scrollIntoView");
   });
 });

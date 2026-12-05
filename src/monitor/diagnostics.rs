@@ -965,7 +965,7 @@ pub const BUNDLE_REDACTED: &str = "[已脱敏]";
 /// - settings.global.updater.proxy_url（更新代理，URL 口径）
 /// - active_profile.password（方案密码：内存明文或磁盘 ENC: 密文，一律置空）
 /// - active_profile.network.proxy_url（HTTP/SOCKS5 代理可含 Basic 认证，URL 口径）
-/// - active_profile.recorded_actions[].value（持久会话录制动作的值：fill/change
+/// - settings.global.persistent_browser_session.recorded_actions[].value（持久会话录制动作的值：fill/change
 ///   是录制时的真实输入——含录制器启发式漏判时落入的明文密码，一律置空；
 ///   navigate 的落地页 URL 剥 query/fragment/userinfo、host/path 保留排障，
 ///   click 无值键不动）
@@ -987,7 +987,7 @@ pub const BUNDLE_SANITIZED_FIELD_PATHS: &[&str] = &[
     "settings.global.updater.proxy_url",
     "active_profile.password",
     "active_profile.network.proxy_url",
-    "active_profile.recorded_actions[].value",
+    "settings.global.persistent_browser_session.recorded_actions[].value",
     "llm.api_key_enc",
     "llm.api_keys_enc.*",
 ];
@@ -1227,6 +1227,13 @@ pub fn sanitize_config_snapshot(
             // 附加请求头整串置空：串内可能内嵌 Cookie/Authorization 等凭据
             redact_string_field(browser, "extra_headers_json");
         }
+        if let Some(actions) = global
+            .get_mut("persistent_browser_session")
+            .and_then(|session| session.get_mut("recorded_actions"))
+            .and_then(|actions| actions.as_array_mut())
+        {
+            redact_recorded_action_values(actions);
+        }
         if let Some(updater) = global.get_mut("updater").and_then(|v| v.as_object_mut()) {
             sanitize_url_field(updater, "proxy_url");
         }
@@ -1270,12 +1277,6 @@ pub fn sanitize_config_snapshot(
         redact_string_field(obj, "password");
         if let Some(network) = obj.get_mut("network").and_then(|v| v.as_object_mut()) {
             sanitize_url_field(network, "proxy_url");
-        }
-        if let Some(actions) = obj
-            .get_mut("recorded_actions")
-            .and_then(|v| v.as_array_mut())
-        {
-            redact_recorded_action_values(actions);
         }
     }
 
@@ -2154,6 +2155,40 @@ mod tests {
                 timeout_seconds: 10,
             },
         ];
+        settings.global.persistent_browser_session.recorded_actions = vec![
+            RecordedAction {
+                action_type: "fill".into(),
+                selector: "#password".into(),
+                strategy: "id".into(),
+                ts: 1,
+                value: Some(RECORDED_FILL_SECRET.into()),
+                frame: None,
+            },
+            RecordedAction {
+                action_type: "change".into(),
+                selector: "#isp".into(),
+                strategy: "id".into(),
+                ts: 2,
+                value: Some(RECORDED_CHANGE_SECRET.into()),
+                frame: None,
+            },
+            RecordedAction {
+                action_type: "navigate".into(),
+                selector: String::new(),
+                strategy: "structure".into(),
+                ts: 3,
+                value: Some(RECORDED_NAVIGATE_URL.into()),
+                frame: None,
+            },
+            RecordedAction {
+                action_type: "click".into(),
+                selector: "#login-btn".into(),
+                strategy: "id".into(),
+                ts: 4,
+                value: None,
+                frame: None,
+            },
+        ];
         settings
     }
 
@@ -2167,40 +2202,6 @@ mod tests {
                 proxy_url: PROXY_NETWORK.into(),
                 dns_servers: Vec::new(),
             }),
-            recorded_actions: vec![
-                RecordedAction {
-                    action_type: "fill".into(),
-                    selector: "#password".into(),
-                    strategy: "id".into(),
-                    ts: 1,
-                    value: Some(RECORDED_FILL_SECRET.into()),
-                    frame: None,
-                },
-                RecordedAction {
-                    action_type: "change".into(),
-                    selector: "#isp".into(),
-                    strategy: "id".into(),
-                    ts: 2,
-                    value: Some(RECORDED_CHANGE_SECRET.into()),
-                    frame: None,
-                },
-                RecordedAction {
-                    action_type: "navigate".into(),
-                    selector: String::new(),
-                    strategy: "structure".into(),
-                    ts: 3,
-                    value: Some(RECORDED_NAVIGATE_URL.into()),
-                    frame: None,
-                },
-                RecordedAction {
-                    action_type: "click".into(),
-                    selector: "#login-btn".into(),
-                    strategy: "id".into(),
-                    ts: 4,
-                    value: None,
-                    frame: None,
-                },
-            ],
             ..ProfileData::default()
         }
     }
@@ -2256,7 +2257,7 @@ mod tests {
         );
         assert_eq!(value["active_profile"]["password"], BUNDLE_REDACTED);
         // 录制动作结构保留：4 条动作齐全且 type 原样（值脱敏见专项测试）
-        let actions = value["active_profile"]["recorded_actions"]
+        let actions = value["settings"]["global"]["persistent_browser_session"]["recorded_actions"]
             .as_array()
             .expect("录制动作数组结构保留");
         assert_eq!(actions.len(), 4);
@@ -2345,11 +2346,11 @@ mod tests {
     #[test]
     fn 脱敏_录制动作fill_change置占位navigate剥参() {
         let value = sanitize_config_snapshot(
-            &SettingsData::default(),
-            &full_sensitive_profile(),
+            &full_sensitive_settings(),
+            &ProfileData::default(),
             &LlmSettings::default(),
         );
-        let actions = value["active_profile"]["recorded_actions"]
+        let actions = value["settings"]["global"]["persistent_browser_session"]["recorded_actions"]
             .as_array()
             .expect("录制动作数组结构保留");
         // fill：值占位、其余字段原样
@@ -2372,9 +2373,9 @@ mod tests {
             &ProfileData::default(),
             &LlmSettings::default(),
         );
-        // ProfileData::default 的 recorded_actions 为空数组：结构原样、无值可脱
+        // SettingsData::default 的全局 recorded_actions 为空数组：结构原样、无值可脱
         assert_eq!(
-            empty["active_profile"]["recorded_actions"],
+            empty["settings"]["global"]["persistent_browser_session"]["recorded_actions"],
             serde_json::json!([])
         );
     }

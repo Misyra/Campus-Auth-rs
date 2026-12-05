@@ -191,9 +191,10 @@ const autosave = createAutosaveController<BrowserTaskDraft>({
 });
 
 /** 关闭编辑器：在途 debounce 立即落盘，保证「退出即生效」承诺 */
-async function closeTaskEditor(): Promise<void> {
-  await autosave.flush("close");
+async function closeTaskEditor(): Promise<boolean> {
+  if (!await autosave.flush("close")) return false;
   clearTaskDraft();
+  return true;
 }
 
 /** 清空编辑器状态（删除 / 放弃新建等无需再保存的场景）。 */
@@ -203,12 +204,13 @@ function clearTaskDraft(): void {
 }
 
 /** 打开指定任务的编辑器（加载详情进草稿；深链 ?task=<id> 也走这里） */
-async function showTaskEditor(taskId: string): Promise<void> {
+async function showTaskEditor(taskId: string, signal?: AbortSignal): Promise<void> {
   // 换编辑对象：上一份草稿在途的改动先补发（不 await——打开必须立刻发生；那一发
   // 以 detached 方式落盘，不会回头改这份新草稿的指纹）
   void autosave.flush("switch");
   try {
-    const data = await tasksApi.get(taskId);
+    const data = await tasksApi.get(taskId, signal);
+    if (signal?.aborted) return;
     // 后端返回 TaskDetail: { summary: { id, name, description, task_type }, config: {...} }
     const summary = data.summary;
     const taskConfig: TaskConfig = data.config ?? {};
@@ -233,6 +235,7 @@ async function showTaskEditor(taskId: string): Promise<void> {
     autosave.markBaseline(draft);
     jsonError.value = "";
   } catch (error) {
+    if (signal?.aborted) return;
     frontendLogger.error("tasks", "加载任务失败: " + taskId, error);
     toastOnly(false, "加载任务失败");
   }
@@ -383,7 +386,7 @@ function formatJson(): void {
   }
 }
 
-async function duplicateTask(taskId: string): Promise<void> {
+async function duplicateTask(taskId: string): Promise<string | undefined> {
   // A11：busy 守卫，避免连点生成 _copy 与 _copy_2 等重复任务
   if (duplicatingIds.has(taskId)) return;
   duplicatingIds.add(taskId);
@@ -411,8 +414,8 @@ async function duplicateTask(taskId: string): Promise<void> {
     payload.name = (baseName + suffix).trim();
     await tasksApi.save(newId, payload);
     await fetchTasks(true);
-    await showTaskEditor(newId);
     frontendLogger.info("tasks", `已复制任务: ${taskId} → ${newId}`);
+    return newId;
   } catch (error) {
     frontendLogger.error("tasks", "复制任务失败: " + taskId, error);
     toastOnly(false, "复制任务失败");
@@ -556,6 +559,9 @@ export function useTasks() {
     jsonError,
     dangerousSteps,
     autosaveState: autosave.autosaveState,
+    autosaveDisplayState: autosave.displayState,
+    retrySave: autosave.retry,
+    hasUnsavedChanges: autosave.hasUnsavedChanges,
     duplicatingIds,
     exportingIds,
     fetchTasks,

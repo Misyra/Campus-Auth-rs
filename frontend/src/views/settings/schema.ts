@@ -74,6 +74,9 @@ export interface SettingSlotDef {
   id: string;
   /** 搜索文本：该块内容的摘要词（schema 是搜索的唯一事实源） */
   text: string;
+  /** 数值校验失败时定位手写控件。控件不可编辑时定位关联开关。 */
+  numberInputs?: Readonly<Record<string, string>>;
+  editingToggleId?: string;
 }
 
 export type SettingsPanelEntry = SettingRowDef | SettingSlotDef;
@@ -217,7 +220,13 @@ const LOGIN_SECTION: SettingsSectionDef = {
       title: "暂停时段",
       keywords: "启用暂停时段 开始时间 结束时间 跨天 定时断网 24 小时制 pause enabled start_hour end_hour",
       entries: [
-        { slot: "monitor-pause", id: "monitor-pause-rows", text: "启用暂停时段 每天在指定时段暂停检测和自动登录 开始时间（时） 结束时间（时） 使用 24 小时制 支持跨天" },
+        {
+          slot: "monitor-pause",
+          id: "monitor-pause-rows",
+          text: "启用暂停时段 每天在指定时段暂停检测和自动登录 开始时间（时） 结束时间（时） 使用 24 小时制 支持跨天",
+          numberInputs: { "pause.start_hour": "settings-pause-start", "pause.end_hour": "settings-pause-end" },
+          editingToggleId: "settings-pause-enabled",
+        },
       ],
     },
   ],
@@ -227,7 +236,7 @@ const LOGIN_SECTION: SettingsSectionDef = {
 const BROWSER_SECTION: SettingsSectionDef = {
   id: "browser",
   label: "浏览器",
-  title: "浏览器选择、超时与反检测参数",
+  title: "浏览器选择、持久会话、超时与反检测参数",
   icon: "chrome",
   panels: [
     {
@@ -303,6 +312,13 @@ const BROWSER_SECTION: SettingsSectionDef = {
       ],
     },
     {
+      id: "browser-persistent-session",
+      title: "持久会话（浏览器记住密码）",
+      chromeless: true,
+      component: "browser-persistent-session",
+      keywords: "启用持久会话 浏览器记住密码 打开浏览器 记住密码 持久浏览器 录制登录点击",
+    },
+    {
       id: "browser-security",
       title: "安全与反检测",
       keywords: "禁用网页安全限制 反自动化检测 自定义脚本 内置脚本 disable_web_security stealth_mode stealth_custom_script",
@@ -323,7 +339,13 @@ const BROWSER_SECTION: SettingsSectionDef = {
       title: "会话保持",
       keywords: "保持浏览器进程 空闲超时 保存浏览器数据 Cookie 持久化 数据目录 Firefox 关闭浏览器 立即关闭 keep_alive idle_timeout_seconds persistent_context",
       entries: [
-        { slot: "browser-session", id: "browser-session-rows", text: "登录完成后保持浏览器进程 空闲超时（秒） 保存浏览器数据 数据目录 关闭浏览器 立即关闭浏览器 会中断正在进行的登录" },
+        {
+          slot: "browser-session",
+          id: "browser-session-rows",
+          text: "登录完成后保持浏览器进程 空闲超时（秒） 保存浏览器数据 数据目录 关闭浏览器 立即关闭浏览器 会中断正在进行的登录",
+          numberInputs: { "worker.idle_timeout_seconds": "settings-worker-idle-timeout" },
+          editingToggleId: "settings-worker-keep-alive",
+        },
       ],
     },
     {
@@ -331,7 +353,13 @@ const BROWSER_SECTION: SettingsSectionDef = {
       title: "高级设置",
       keywords: "纯净模式 窗口尺寸 用户代理 UA 额外启动参数 推荐参数 viewport_width viewport_height user_agent browser_args",
       entries: [
-        { slot: "browser-advanced", id: "browser-advanced-rows", text: "纯净模式（推荐） 浏览器窗口尺寸 用户代理（UA） 额外启动参数 加载推荐参数 每行一个 # 开头为注释" },
+        {
+          slot: "browser-advanced",
+          id: "browser-advanced-rows",
+          text: "纯净模式（推荐） 浏览器窗口尺寸 用户代理（UA） 额外启动参数 加载推荐参数 每行一个 # 开头为注释",
+          numberInputs: { "browser.viewport_width": "settings-vp-w", "browser.viewport_height": "settings-vp-h" },
+          editingToggleId: "settings-browser-pure-mode",
+        },
       ],
     },
   ],

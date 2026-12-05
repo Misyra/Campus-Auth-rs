@@ -105,8 +105,9 @@ function mapBackendStatus(raw: Record<string, unknown>): Partial<StatusSnapshot>
     ? null
     : Number(raw.cooling_down_remaining);
   out.connectivity = (raw.connectivity as ConnectivityAssessment | undefined) ?? status.connectivity;
-  out.last_probe_evidence = (raw.last_probe_evidence as ProbeEvidence | null | undefined)
-    ?? status.last_probe_evidence;
+  out.last_probe_evidence = raw.last_probe_evidence === undefined
+    ? status.last_probe_evidence
+    : raw.last_probe_evidence as ProbeEvidence | null;
   // G23：检测/登录次数改用后端新增的累计字段 probe_total / login_total
   //（consecutive_failures / retry_count 是瞬时重试计数，此前被误当作次数展示）。
   // 后端字段缺失时沿用当前值兜底（旧版本后端不至于把计数清零）
@@ -116,7 +117,9 @@ function mapBackendStatus(raw: Record<string, unknown>): Partial<StatusSnapshot>
   out.retry_count = Number(raw.retry_count ?? status.retry_count ?? 0);
   out.monitoring_seconds = Number(raw.monitoring_seconds ?? status.monitoring_seconds ?? 0);
   out.runtime_seconds = Number(raw.uptime_seconds ?? status.runtime_seconds ?? 0);
-  out.last_check_time = (raw.last_check_time as string | null) ?? status.last_check_time;
+  out.last_check_time = raw.last_check_time === undefined
+    ? status.last_check_time
+    : raw.last_check_time as string | null;
   out.login_status = raw.login_status as string | undefined;
   out.snapshot_version = Number(raw.snapshot_version ?? 0);
   out.update_progress = (raw.update_progress as StatusSnapshot["update_progress"]) ?? null;
@@ -125,31 +128,29 @@ function mapBackendStatus(raw: Record<string, unknown>): Partial<StatusSnapshot>
   return out;
 }
 
-// B6：status 双源竞态防护。
-// WS 推送是权威实时源，轮询是低优先级刷新。P14：后端快照携带单调新鲜度字段，
-// 据此比较而非"epoch 不等即丢"：
-// - 优先用 snapshot_version（每次发布严格 +1，可区分同一秒内的多次变化）；
-// - 旧后端无该字段（0）时回退 uptime_seconds（运行时长，秒级单调递增）：
-//   轮询响应不早于当前已应用状态 → 应用；更早 → 丢弃，避免过期响应回退状态。
-// statusEpoch 计数器保留用于中断明显过旧的请求：in-flight 期间 WS 推送超过
-// 1 次（差值 > 1）说明期间数据已多次演进，直接丢弃不再比较。
+// 有运行标识的后端可在同一实例内直接比较版本。旧版响应继续使用推送代数与运行时长兜底。
 let statusEpoch = 0;
-// 当前已应用状态的新鲜度（后端 snapshot_version / uptime_seconds，单调递增；0 表示尚未应用过）
+let currentRuntime: string | null = null;
+const retiredRuntimes = new Set<string>();
 let appliedVersion = 0;
 let appliedUptime = 0;
 let cooldownDeadline = 0;
 let lastServerCooldownRemaining: number | null = null;
 let cooldownTimer: ReturnType<typeof setInterval> | null = null;
 
+function resetCooldownClock(): void {
+  cooldownDeadline = 0;
+  lastServerCooldownRemaining = null;
+  if (cooldownTimer !== null) {
+    clearInterval(cooldownTimer);
+    cooldownTimer = null;
+  }
+}
+
 /** 按后端给出的冷却基线在本地逐秒递减；重复快照不会把截止时间向后推。 */
 function syncCooldownClock(mapped: Partial<StatusSnapshot>): void {
   if (!mapped.cooling_down) {
-    cooldownDeadline = 0;
-    lastServerCooldownRemaining = null;
-    if (cooldownTimer !== null) {
-      clearInterval(cooldownTimer);
-      cooldownTimer = null;
-    }
+    resetCooldownClock();
     return;
   }
   const incoming = mapped.cooling_down_remaining;
@@ -171,28 +172,42 @@ function syncCooldownClock(mapped: Partial<StatusSnapshot>): void {
   }
 }
 
-/** 应用映射后的状态并同步已应用新鲜度（raw 为后端原始快照，可能缺新鲜度字段） */
-function applyStatus(mapped: Partial<StatusSnapshot>, raw: Record<string, unknown>): void {
+function runtimeId(raw: Record<string, unknown>): string | null {
+  return typeof raw.runtime_id === "string" && raw.runtime_id ? raw.runtime_id : null;
+}
+
+/** 两个来源共享同实例的版本判断，首个新实例快照重新建立基准。 */
+function applyStatus(raw: Record<string, unknown>, runtime: string | null, fromPush: boolean): boolean {
+  const version = Number(raw.snapshot_version ?? 0);
+  const uptime = Number(raw.uptime_seconds ?? 0);
+  if (runtime && runtime !== currentRuntime) {
+    if (retiredRuntimes.has(runtime)) return false;
+    if (currentRuntime) retiredRuntimes.add(currentRuntime);
+    currentRuntime = runtime;
+    appliedVersion = 0;
+    appliedUptime = 0;
+    resetCooldownClock();
+  } else if (runtime || !fromPush) {
+    if (version > 0 || (runtime && raw.snapshot_version === 0)) {
+      if (version < appliedVersion) return false;
+    } else if (uptime > 0 && uptime < appliedUptime) {
+      return false;
+    }
+  }
+
+  const mapped = mapBackendStatus(raw);
   syncCooldownClock(mapped);
   Object.assign(status, mapped);
-  const version = Number(raw.snapshot_version);
   if (Number.isFinite(version) && version > 0) appliedVersion = version;
-  const uptime = Number(raw.uptime_seconds);
   if (Number.isFinite(uptime) && uptime > 0) appliedUptime = uptime;
+  return true;
 }
 
-/** WebSocket 推送的状态更新入口（权威源，总是应用） */
-function updateStatus(data: Partial<StatusSnapshot>): void {
+/** 应用 WebSocket 推送的后端原始状态。 */
+function updateStatus(data: Record<string, unknown>): void {
   if (data && typeof data === "object") {
-    statusEpoch += 1;
-    const raw = data as Record<string, unknown>;
-    applyStatus(mapBackendStatus(raw), raw);
+    if (applyStatus(data, runtimeId(data), true)) statusEpoch += 1;
   }
-}
-
-/** 轮询请求发起时记录计数器快照，供响应到达时判定是否已过期 */
-function statusEpochAtRequest(): number {
-  return statusEpoch;
 }
 
 const networkStatus = computed(() => {
@@ -274,23 +289,16 @@ const networkStatusDetail = computed(() => {
 /// 成功（服务端可达），返回 `true`，否则会把正常的并发保护误判为断连。
 async function fetchStatus(): Promise<boolean> {
   const { notify } = useNotifications();
-  const startEpoch = statusEpochAtRequest();
+  const startEpoch = statusEpoch;
+  const requestRuntime = currentRuntime;
   try {
     const data = await monitorApi.fetchStatus();
     const raw = data as unknown as Record<string, unknown>;
-    // B6/P14：in-flight 期间 WS 推送超过 1 次（差值 > 1）→ 请求明显过旧，直接丢弃
-    if (statusEpoch - startEpoch > 1) return true;
-    // 否则按单调新鲜度比较：仅当响应不早于当前已应用状态才应用，
-    // 替换原"epoch 不等即丢"——相同数据的 WS 推送不再导致轮询响应被无谓丢弃。
-    // 优先 snapshot_version（严格单调）；旧后端缺字段时回退 uptime_seconds 比较
-    const freshVersion = Number(raw.snapshot_version ?? 0);
-    const freshUptime = Number(raw.uptime_seconds ?? 0);
-    if (freshVersion > 0) {
-      if (appliedVersion > 0 && freshVersion < appliedVersion) return true;
-    } else if (freshUptime > 0 && freshUptime < appliedUptime) {
-      return true;
-    }
-    applyStatus(mapBackendStatus(raw), raw);
+    const runtime = runtimeId(raw);
+    // 已切换到新实例时，无法归入当前实例的在途请求不能再切换基准。
+    if (runtime !== currentRuntime && requestRuntime !== currentRuntime) return true;
+    if (!runtime && statusEpoch - startEpoch > 1) return true;
+    if (!applyStatus(raw, runtime, false)) return true;
     // F3：从失败恢复时提示已重连（trackRecovery 仅在之前处于失败状态时返回 true）
     if (fetchStatusFail.trackRecovery()) {
       notify(true, "已重新连接到服务器", "network");

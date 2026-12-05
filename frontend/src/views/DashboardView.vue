@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import IconApp from "@/components/common/IconApp.vue";
+import type { IconName } from "@/components/common/IconApp.vue";
+import AppDropdownMenu from "@/components/common/AppDropdownMenu.vue";
+import AppDropdownMenuItem from "@/components/common/AppDropdownMenuItem.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import ListLoadError from "@/components/common/ListLoadError.vue";
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useStatus } from "@/composables/useStatus";
@@ -61,6 +65,7 @@ let envRetryTimer: ReturnType<typeof setTimeout> | null = null;
 // ---- 悬浮工具条：默认收起为闪电球，点开展开动作列（speed dial）----
 const dockOpen = ref(false);
 const dockEl = ref<HTMLElement | null>(null);
+const dockToggle = ref<HTMLButtonElement | null>(null);
 
 // ---- 工具条位置：自由拖动 + localStorage 记忆 ----
 // 存 right/bottom 偏移而非 left/top：换视口尺寸后仍保持「贴哪一角」的语义；
@@ -172,10 +177,35 @@ function onDockResize(): void {
   viewport.value = { w: window.innerWidth, h: window.innerHeight };
 }
 
-/** 收起并执行动作：点动作即执行，不必再手动收起 */
-function runDockAction(action: () => void): void {
+interface QuickAction {
+  label: string;
+  icon: IconName;
+  disabled?: boolean;
+  run: () => void;
+  reveal?: () => void;
+}
+
+/** 收起展开条后将焦点交给结果区，或归还触发按钮。 */
+function runDockAction(action: QuickAction): void {
   dockOpen.value = false;
-  action();
+  action.run();
+  if (action.reveal) action.reveal();
+  else dockToggle.value?.focus({ preventScroll: true });
+}
+
+let revealAfterMenuClose: QuickAction["reveal"];
+
+function runHeroAction(action: QuickAction): void {
+  revealAfterMenuClose = action.reveal;
+  action.run();
+}
+
+function onHeroMenuCloseFocus(event: Event): void {
+  if (!revealAfterMenuClose) return;
+  const reveal = revealAfterMenuClose;
+  revealAfterMenuClose = undefined;
+  event.preventDefault();
+  reveal();
 }
 
 // 外部点击 / Esc 收起：监听常驻（开销可忽略），展开态才生效；
@@ -189,6 +219,7 @@ function onDocPointerDown(e: PointerEvent): void {
 function onDocKeydown(e: KeyboardEvent): void {
   if (e.key === "Escape" && dockOpen.value) {
     dockOpen.value = false;
+    if (dockEl.value?.contains(document.activeElement)) dockToggle.value?.focus();
   }
 }
 
@@ -205,7 +236,7 @@ function runDiagnostics(): void {
 function refreshDashboard(): void {
   void s.fetchStatus();
   void ui.fetchLoginHistory(true);
-  void logs.fetchLogs();
+  void logs.fetchLogs(true);
 }
 
 // 与顶栏主题钮同语义：快捷切换写显式明/暗，「跟随系统」仍在外观设置页选择
@@ -216,12 +247,37 @@ function toggleTheme(): void {
   appearance.theme = isDarkTheme.value ? "light" : "dark";
 }
 
+const quickActions = computed<QuickAction[]>(() => [
+  {
+    label: s.status.monitoring ? "停止监测" : "开始监测",
+    icon: s.status.monitoring ? "pause" : "play",
+    disabled: s.busy.monitor,
+    run: () => void ui.toggleMonitor(),
+  },
+  {
+    label: "手动登录",
+    icon: "log-in",
+    disabled: s.busy.action || s.busy.loginCooldown || s.busy.login,
+    run: () => void ui.manualLogin(),
+  },
+  { label: "网络测试", icon: "wifi", disabled: s.busy.action, run: () => void ui.testNetwork() },
+  {
+    label: diagPanelRef.value?.running ? "查看诊断进度" : "开始诊断",
+    icon: "activity",
+    run: runDiagnostics,
+    reveal: () => diagPanelRef.value?.reveal(),
+  },
+  { label: "刷新数据", icon: "refresh", run: refreshDashboard },
+  { label: isDarkTheme.value ? "切换浅色主题" : "切换深色主题", icon: isDarkTheme.value ? "sun" : "moon", run: toggleTheme },
+]);
+
 onMounted(() => {
   document.addEventListener("pointerdown", onDocPointerDown);
   document.addEventListener("keydown", onDocKeydown);
   window.addEventListener("resize", onDockResize);
   void ui.fetchLoginHistory();
   void logs.fetchLogs();
+  if (logs.autoScroll.value) scrollToBottom();
   void refreshEnv().then(() => {
     // 后端启动时的环境探测是后台任务，可能晚于本次请求完成：首次取到
     // "未就绪"时延迟复查一次，避免磁盘环境完好却误挂未就绪横幅
@@ -258,9 +314,11 @@ const historyChannelLabels: Record<LoginChannel, string> = {
 
 // ---- 日志 ----
 const logViewer = ref<HTMLElement | null>(null);
+const logFollowButton = ref<HTMLButtonElement | null>(null);
 
 function scrollToBottom() {
   logs.autoScroll.value = true;
+  logs.markAtBottom();
   // 必须瞬时跳底：平滑滚动的中间帧会触发 onLogScroll 把 autoScroll 翻成 false，
   // 启动窗口内到达的日志会被误计入"新消息"（勿给 .log-viewer 加 scroll-behavior: smooth）
   nextTick(() => {
@@ -268,9 +326,26 @@ function scrollToBottom() {
   });
 }
 
+function toggleAutoScroll(): void {
+  logs.followPaused.value = logs.autoScroll.value;
+  if (logs.followPaused.value) logs.autoScroll.value = false;
+  else scrollToBottom();
+}
+
+function resumeFromNewLogs(): void {
+  logs.followPaused.value = false;
+  scrollToBottom();
+  logFollowButton.value?.focus({ preventScroll: true });
+}
+
+function scrollLogEdge(toEnd: boolean): void {
+  const viewer = logViewer.value;
+  if (viewer) viewer.scrollTop = toEnd ? viewer.scrollHeight : 0;
+}
+
 // P11：滚动节流——同一帧内的多次 scroll 事件合并为一次（rAF 内读取 scrollTop）
 const onLogScroll = throttleRaf(() => {
-  if (!logViewer.value) return;
+  if (!logViewer.value || logs.followPaused.value) return;
   const { scrollTop, scrollHeight, clientHeight } = logViewer.value;
   const atBottom = scrollTop + clientHeight >= scrollHeight - 40;
   logs.autoScroll.value = atBottom;
@@ -278,19 +353,27 @@ const onLogScroll = throttleRaf(() => {
   if (atBottom) logs.markAtBottom();
 });
 
-// 日志实时追加时自动滚动到底部。
-// P13：监听最后一条的 seq（全局单调递增）而非数组长度——缓冲达上限后长度不变、
-// 每次 splice 裁剪 push 长度恒定，旧写法会导致 autoScroll 开着也不滚动；
-// seq 在缓冲满员后仍持续变化，任何新日志都能触发。
-// 旧后端条目缺 seq 时回退监听长度（与原行为一致）。
+// 只在可见列表的末尾变化时跟随。缓冲达到上限后长度不变，末条仍能变更。
 watch(
-  () => logs.logs[logs.logs.length - 1]?.seq ?? logs.logs.length,
+  () => logs.filteredLogs.value.at(-1),
   () => {
-    if (logs.autoScroll.value) nextTick(scrollToBottom);
+    if (logs.autoScroll.value) scrollToBottom();
   },
 );
 
 // ---- 日志筛选 ----
+const hasLogFilters = computed(() => Boolean(logs.logFilter.level || logs.logFilter.source || logs.logFilter.search));
+const logSearchInput = ref<HTMLInputElement | null>(null);
+
+function clearLogFilters(): void {
+  Object.assign(logs.logFilter, { level: "", source: "", search: "" });
+  logSearchInput.value?.focus({ preventScroll: true });
+}
+
+function clearLogSearch(event: KeyboardEvent): void {
+  if (!event.isComposing) logs.logFilter.search = "";
+}
+
 const logLevelOptions: SelectOption[] = [
   { value: "", label: "全部级别" },
   { value: "ERROR", label: "ERROR" },
@@ -307,6 +390,17 @@ const baseLogSourceOptions: SelectOption[] = [
 
 function getSourceLabel(src: string): string {
   return LOG_SOURCE_LABELS[src] || src;
+}
+
+// 服务重启后可能复用序号，用日志对象生成稳定的行标识。
+const logRowIds = new WeakMap<object, number>();
+let nextLogRowId = 0;
+function logRowId(entry: object): number {
+  const existing = logRowIds.get(entry);
+  if (existing !== undefined) return existing;
+  const id = ++nextLogRowId;
+  logRowIds.set(entry, id);
+  return id;
 }
 
 // 后端 target 和前端 scope 会随模块扩展，动态补充当前日志中尚未预置的来源，
@@ -340,16 +434,44 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
        外壳契约化后这是顶层页面入场的唯一出处——layout.css 的结构选择器入场
        （pageEnter）已退役，不再与 .page-in 同特异度竞争。 -->
   <div class="page-content dashboard-page page-in">
-    <!-- 主状态行：网络结论 + 主操作（启动/停止检测）。
-         启动检测自顶栏迁入首页：它是页面的主行为，放在状态旁语义更近。 -->
+    <!-- 登录和监测是首页的主要操作，留在状态旁便于首次使用和掉线时操作。 -->
     <div class="network-status-banner network-status-hero" :class="s.networkStatus.value">
       <div class="network-status-symbol"><IconApp :name="s.status.monitoring ? 'wifi' : 'pause'" /></div>
       <div class="network-status-copy">
         <strong class="status-text"><span class="status-dot"></span>{{ s.status.monitoring ? s.networkStatusText.value : '自动监测已停止' }}</strong>
         <span v-if="s.status.monitoring" class="status-detail">{{ s.networkStatusDetail.value }}</span>
       </div>
+      <div class="hero-quick-menu">
+        <AppDropdownMenu @close-auto-focus="onHeroMenuCloseFocus">
+          <template #trigger>
+            <button type="button" class="btn btn-sm btn-secondary">
+              <IconApp class="btn-icon" name="zap" />
+              快捷操作
+            </button>
+          </template>
+          <AppDropdownMenuItem
+            v-for="action in quickActions"
+            :key="action.label"
+            :disabled="action.disabled"
+            @select="runHeroAction(action)"
+          >
+            <IconApp :name="action.icon" class="icon-sm" />
+            {{ action.label }}
+          </AppDropdownMenuItem>
+        </AppDropdownMenu>
+      </div>
       <div class="hero-actions">
         <button v-if="s.busy.login" class="btn btn-danger" @click="ui.cancelLogin()" title="取消正在执行的登录"><IconApp name="close" />取消登录</button>
+        <button
+          v-else
+          type="button"
+          class="btn btn-secondary"
+          :disabled="s.busy.action || s.busy.loginCooldown"
+          @click="ui.manualLogin()"
+        >
+          <IconApp class="btn-icon" name="log-in" />
+          手动登录
+        </button>
         <button
           class="btn"
           :class="s.status.monitoring ? 'btn-secondary' : 'btn-primary'"
@@ -360,7 +482,7 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
         >
           <span v-if="s.busy.monitor" class="spinner" :class="{ 'spinner-on-accent': !s.status.monitoring }"></span>
           <IconApp v-else class="btn-icon" :name="s.status.monitoring ? 'pause' : 'play'" />
-          <span class="monitor-action-label">{{ s.busy.monitor ? "处理中..." : (s.status.monitoring ? "停止检测" : "启动检测") }}</span>
+          <span>{{ s.busy.monitor ? "处理中..." : (s.status.monitoring ? "停止检测" : "启动检测") }}</span>
         </button>
       </div>
     </div>
@@ -433,7 +555,7 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
 
     <!-- 一键网络诊断 + 实时日志双栏行：左诊断右日志，grid 默认 stretch 等高——
          右列日志卡固定高度主导行高，左列诊断卡吃满同行高度（上限钉在同一变量，
-         内容超出转卡内滚动），两卡上下缘严格对齐；≤1100px 折回单列
+         内容超出转卡内滚动），正文较窄时折回单列
          （见 dashboard.css 的 .dashboard-split） -->
     <div class="dashboard-split">
       <NetworkDiagnosticsPanel ref="diagPanelRef" />
@@ -442,15 +564,15 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
            固定高度（行高主导者），内部 .log-viewer 滚动 -->
       <div class="card log-card">
         <div class="card-header">
-          <h2>实时日志</h2>
+          <h2 id="dashboard-log-heading">实时日志</h2>
           <div class="flex-row gap-sm">
-            <button class="btn btn-icon-only" :class="{ 'btn-active': logs.autoScroll.value }" @click="logs.autoScroll.value = !logs.autoScroll.value" :title="logs.autoScroll.value ? '自动滚动：开' : '自动滚动：关'" :aria-label="logs.autoScroll.value ? '自动滚动：开' : '自动滚动：关'">
+            <button ref="logFollowButton" type="button" class="btn btn-icon-only" :class="{ 'btn-active': logs.autoScroll.value }" :aria-pressed="logs.autoScroll.value" @click="toggleAutoScroll" title="跟随最新日志" aria-label="跟随最新日志">
               <IconApp :name="logs.autoScroll.value ? 'arrow-up' : 'arrow-down'" />
             </button>
-            <button class="btn btn-icon-only" @click="logs.fetchLogs()" title="刷新" aria-label="刷新">
-              <IconApp name="refresh" />
+            <button type="button" class="btn btn-icon-only" :disabled="logs.loading.value" @click="logs.fetchLogs(true)" title="刷新日志" aria-label="刷新日志">
+              <IconApp name="refresh" :class="{ spin: logs.loading.value }" />
             </button>
-            <button class="btn btn-icon-only" @click="logs.clearLogs()" title="清空" aria-label="清空">
+            <button type="button" class="btn btn-icon-only" :disabled="!logs.logs.length" @click="logs.clearLogs()" title="清空当前日志视图" aria-label="清空当前日志视图">
               <IconApp name="trash" />
             </button>
           </div>
@@ -459,22 +581,55 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
           <div class="log-toolbar">
             <CustomSelect v-model="logs.logFilter.level" :options="logLevelOptions" aria-label="日志级别" compact />
             <CustomSelect v-model="logs.logFilter.source" :options="logSourceOptions" aria-label="日志来源" compact />
-            <input v-model="logs.logFilter.search" type="text" placeholder="搜索日志..." class="log-search" aria-label="搜索日志" />
+            <div class="log-search-controls">
+              <input
+                ref="logSearchInput"
+                v-model="logs.logFilter.search"
+                type="text"
+                placeholder="搜索日志…"
+                class="log-search"
+                aria-label="搜索日志"
+                @keydown.esc="clearLogSearch"
+              />
+              <button v-if="hasLogFilters" type="button" class="btn btn-xs log-clear-filters" @click="clearLogFilters">
+                清除筛选
+              </button>
+            </div>
           </div>
-          <div ref="logViewer" class="log-viewer" @scroll="onLogScroll">
-            <EmptyState v-if="!logs.filteredLogs.value.length">
-              <span>{{ logs.logFilter.search || logs.logFilter.level || logs.logFilter.source ? '无匹配日志' : '暂无日志' }}</span>
-            </EmptyState>
-            <div v-else class="log-entries">
+          <ListLoadError
+            v-if="logs.loadFailed.value"
+            class="log-load-error"
+            title="日志历史加载失败"
+            detail="已显示的日志会保留"
+            :loading="logs.loading.value"
+            @retry="logs.fetchLogs(true)"
+          />
+          <!-- 日志区可聚焦，Home / End 只控制自身的滚动。 -->
+          <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -->
+          <div
+            ref="logViewer"
+            class="log-viewer"
+            role="region"
+            aria-labelledby="dashboard-log-heading"
+            tabindex="0"
+            @scroll="onLogScroll"
+            @keydown.home.self.prevent="scrollLogEdge(false)"
+            @keydown.end.self.prevent="scrollLogEdge(true)"
+          >
+            <div v-if="!logs.initialized.value" class="loading-state" role="status">
+              <div class="spinner"></div><p>正在加载日志…</p>
+            </div>
+            <EmptyState v-else-if="!logs.filteredLogs.value.length && (hasLogFilters || !logs.loadFailed.value)" :title="hasLogFilters ? '无匹配日志' : '暂无日志'" />
+            <div v-else-if="logs.filteredLogs.value.length" class="log-entries">
               <div
-                v-for="(item, index) in logs.filteredLogs.value"
-                :key="item.seq ?? index + '-' + item.timestamp + '-' + item.message"
+                v-for="item in logs.filteredLogs.value"
+                :key="logRowId(item)"
                 class="log-entry"
                 :class="[item.level ? 'log-' + item.level.toLowerCase() : '']"
               >
                 <span class="log-time">{{ formatTimestamp(item.timestamp) }}</span>
                 <span v-if="item.level" class="log-level-badge" :class="'log-' + item.level.toLowerCase()">{{ item.level }}</span>
-                <span v-if="item.source" class="log-source-badge" :class="'source-' + item.source">{{ getSourceLabel(item.source) }}</span>
+                <span v-if="item.source" class="log-source-badge" :class="'source-' + item.source" :title="getSourceLabel(item.source)">{{ getSourceLabel(item.source) }}</span>
                 <div class="log-content">
                   <span class="log-message">{{ stripScreenshotHint(item.message) }}</span>
                   <div v-if="extractScreenshotUrl(item.message)" class="log-screenshot-wrap">
@@ -494,11 +649,11 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
                 </div>
               </div>
             </div>
-            <button v-if="logs.newLogCount.value > 0" class="new-logs-btn" @click="scrollToBottom(); logs.newLogCount.value = 0">
-              <IconApp name="arrow-down" />
-              {{ logs.newLogCount.value }} 条新消息
-            </button>
           </div>
+          <button v-if="logs.newLogCount.value > 0" type="button" class="new-logs-btn" @click="resumeFromNewLogs">
+            <IconApp name="arrow-down" />
+            {{ logs.newLogCount.value }} 条新消息
+          </button>
         </div>
       </div>
     </div>
@@ -510,21 +665,31 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
       <div class="card-header">
         <h2>登录历史</h2>
         <div class="history-actions">
-          <button class="btn btn-sm btn-icon-only" @click="fetchLoginHistory(true)" title="刷新" aria-label="刷新登录历史">
-            <IconApp name="refresh" />
+          <button type="button" class="btn btn-sm btn-icon-only" :disabled="ui.loginHistoryLoading.value || ui.loginHistoryClearing.value" @click="fetchLoginHistory(true)" title="刷新登录历史" aria-label="刷新登录历史">
+            <IconApp name="refresh" :class="{ spin: ui.loginHistoryLoading.value }" />
           </button>
-          <button class="btn btn-sm btn-icon-only" @click="clearLoginHistory" title="清空" aria-label="清空登录历史" :disabled="!loginHistory.length">
+          <button type="button" class="btn btn-sm btn-icon-only" @click="clearLoginHistory" title="清空登录历史" aria-label="清空登录历史" :disabled="!loginHistory.length || ui.loginHistoryClearing.value">
             <IconApp name="trash" />
           </button>
         </div>
       </div>
       <div class="card-body">
-        <EmptyState v-if="!loginHistory.length" icon="clock" title="暂无登录记录" description="配置账号后，可立即尝试一次登录">
+        <ListLoadError
+          v-if="ui.loginHistoryLoadFailed.value"
+          title="登录历史加载失败"
+          :cached="ui.loginHistoryLoaded.value"
+          :loading="ui.loginHistoryLoading.value || ui.loginHistoryClearing.value"
+          @retry="fetchLoginHistory(true)"
+        />
+        <div v-if="!ui.loginHistoryLoaded.value && !ui.loginHistoryLoadFailed.value" class="loading-state" role="status">
+          <div class="spinner"></div><p>正在加载登录历史…</p>
+        </div>
+        <EmptyState v-else-if="ui.loginHistoryLoaded.value && !ui.loginHistoryLoadFailed.value && !loginHistory.length" icon="clock" title="暂无登录记录" description="配置账号后，可立即尝试一次登录">
           <template #actions>
             <button class="btn btn-sm btn-secondary" type="button" @click="router.push({ name: 'profiles' })">去配置账号</button>
           </template>
         </EmptyState>
-        <div v-else class="history-list">
+        <div v-else-if="loginHistory.length" class="history-list">
           <div v-for="(item, idx) in loginHistory" :key="idx" class="history-item" :class="item.result === 'success' ? 'success' : 'failed'">
             <div class="history-status">
               <IconApp name="check" v-if="item.result === 'success'" />
@@ -545,84 +710,18 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
         </div>
       </div>
     </div>
+  </div>
 
-    <!-- 悬浮工具条（speed dial）：默认收起为主色闪电球，点开自球体上方展开一条
-         连体展开条（48px 动作钮与球同尺寸、细分隔线分行，悬停左侧浮出说明），
-         点动作直接执行并收起；外部点击 / Esc 收起。fixed 定位不随内容滚动。
-         球体可自由拖动重定位（localStorage 记忆，右/下偏移锚定），拖到顶部区域
-         展开条自动改为向下弹出。 -->
+  <!-- 悬浮工具条独立于动画容器，避免 transform 使固定定位随内容滚动。 -->
+  <Teleport to="body">
     <div
       ref="dockEl"
       class="dash-dock"
       :class="{ open: dockOpen, 'expand-down': !expandUp, dragging: dockDragging }"
       :style="dockStyle"
     >
-      <div class="dash-dock-actions" role="toolbar" aria-label="快捷操作" :aria-hidden="!dockOpen">
-        <button
-          type="button"
-          class="dash-dock-btn"
-          :data-tip="s.status.monitoring ? '停止监测' : '开始监测'"
-          :aria-label="s.status.monitoring ? '停止监测' : '开始监测'"
-          :tabindex="dockOpen ? 0 : -1"
-          :disabled="s.busy.monitor"
-          @click="runDockAction(() => void ui.toggleMonitor())"
-        >
-          <IconApp :name="s.status.monitoring ? 'pause' : 'play'" />
-        </button>
-        <button
-          type="button"
-          class="dash-dock-btn"
-          data-tip="手动登录"
-          aria-label="手动登录"
-          :tabindex="dockOpen ? 0 : -1"
-          :disabled="s.busy.action || s.busy.loginCooldown || s.busy.login"
-          @click="runDockAction(() => void ui.manualLogin())"
-        >
-          <IconApp name="log-in" />
-        </button>
-        <button
-          type="button"
-          class="dash-dock-btn"
-          data-tip="网络测试"
-          aria-label="网络测试"
-          :tabindex="dockOpen ? 0 : -1"
-          :disabled="s.busy.action"
-          @click="runDockAction(() => void ui.testNetwork())"
-        >
-          <IconApp name="wifi" />
-        </button>
-        <button
-          type="button"
-          class="dash-dock-btn"
-          data-tip="开始诊断"
-          aria-label="开始诊断"
-          :tabindex="dockOpen ? 0 : -1"
-          @click="runDockAction(() => runDiagnostics())"
-        >
-          <IconApp name="activity" />
-        </button>
-        <button
-          type="button"
-          class="dash-dock-btn"
-          data-tip="刷新数据"
-          aria-label="刷新数据"
-          :tabindex="dockOpen ? 0 : -1"
-          @click="runDockAction(() => refreshDashboard())"
-        >
-          <IconApp name="refresh" />
-        </button>
-        <button
-          type="button"
-          class="dash-dock-btn"
-          :data-tip="isDarkTheme ? '切换浅色主题' : '切换深色主题'"
-          :aria-label="isDarkTheme ? '切换浅色主题' : '切换深色主题'"
-          :tabindex="dockOpen ? 0 : -1"
-          @click="runDockAction(() => toggleTheme())"
-        >
-          <IconApp :name="isDarkTheme ? 'sun' : 'moon'" />
-        </button>
-      </div>
       <button
+        ref="dockToggle"
         type="button"
         class="dash-dock-toggle"
         data-tip="快捷操作"
@@ -636,13 +735,32 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
       >
         <IconApp :name="dockOpen ? 'close' : 'zap'" />
       </button>
+      <div class="dash-dock-actions" role="toolbar" aria-label="快捷操作" :aria-hidden="!dockOpen">
+        <button
+          v-for="action in quickActions"
+          :key="action.label"
+          type="button"
+          class="dash-dock-btn"
+          :data-tip="action.label"
+          :aria-label="action.label"
+          :tabindex="dockOpen ? 0 : -1"
+          :disabled="action.disabled"
+          @click="runDockAction(action)"
+        >
+          <IconApp :name="action.icon" />
+        </button>
+      </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
-/* 悬浮工具条容器：竖排右对齐，展开条在球体上方展开。
-   right/bottom 由内联样式提供（拖动 + localStorage 记忆），此处不写死 */
+.hero-quick-menu {
+  display: none;
+  flex: none;
+}
+
+/* 窄屏使用状态区内的菜单，给诊断和日志等右侧操作留出全部点击区域。 */
 .dash-dock {
   position: fixed;
   display: flex;
@@ -651,6 +769,11 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
   gap: 6px;
   z-index: var(--z-dropdown);
   user-select: none;
+}
+
+@media (max-width: 768px) {
+  .hero-quick-menu { display: block; }
+  .dash-dock { display: none; }
 }
 
 /* 球体被拖到顶部区域时改为向下展开：column-reverse 让球位居条上方 */
@@ -767,6 +890,7 @@ function openFullscreen(url: string) { window.open(url, "_blank", "noopener,nore
    否则拖动会变成滚动页面 */
 .dash-dock-toggle {
   position: relative;
+  order: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;

@@ -45,7 +45,7 @@ const { scripts, fetchDirectory } = useTaskDirectory();
 const availableBinaries = ref<BinaryInfo[]>([]);
 const editingTask = ref<ScriptDraft | null>(null);
 /** 旧版多段 .py 文件正被显式另存为合法任务 ID。 */
-const legacyMigrationId = ref("");
+const legacyMigrationId = computed(() => editingTask.value?._legacyMigrationId ?? "");
 
 /**
  * 新建脚本的 ID 是否已确认（见 `ScriptGapContext.idPending`）。
@@ -140,7 +140,8 @@ const autosave = createAutosaveController<ScriptDraft>({
   fingerprintOf: fingerprint,
   blockReasonOf: gapBlocker((draft) => scriptDraftGaps(draft, gapContext())),
   persist: async (draft) => {
-    if (legacyMigrationId.value) {
+    const oldId = draft._legacyMigrationId;
+    if (oldId) {
       const ids = allTaskIds();
       const current = await tasksApi.list();
       if (ids.has(draft.id.trim()) || current.some((task) => task.id === draft.id.trim())) {
@@ -148,9 +149,7 @@ const autosave = createAutosaveController<ScriptDraft>({
       }
     }
     await scriptsApi.save(draft.id.trim(), scriptDraftPayload(draft));
-    if (legacyMigrationId.value) {
-      const oldId = legacyMigrationId.value;
-      legacyMigrationId.value = "";
+    if (oldId) {
       try {
         await scriptsApi.delete(oldId);
       } catch (error) {
@@ -162,6 +161,7 @@ const autosave = createAutosaveController<ScriptDraft>({
   onSaved: (draft) => {
     // 首次落盘后 ID 固定：文件名是定时任务的引用值，改 ID 等于换一个脚本
     draft._isNew = false;
+    delete draft._legacyMigrationId;
     // 落盘之后就没有"还在输入"这回事了（否则缺口条会一直挂着那句话）
     scriptIdPending.value = false;
   },
@@ -171,14 +171,14 @@ const autosave = createAutosaveController<ScriptDraft>({
 });
 
 /** 关闭编辑器：在途 debounce 立即落盘（「退出即生效」承诺） */
-async function closeScriptEditor(): Promise<void> {
-  await autosave.flush("close");
+async function closeScriptEditor(): Promise<boolean> {
+  if (!await autosave.flush("close")) return false;
   clearScriptDraft();
+  return true;
 }
 
 /** 清空编辑器状态（删除脚本等无需再保存的场景）；草稿由控制器一并关掉 */
 function clearScriptDraft(): void {
-  legacyMigrationId.value = "";
   scriptIdPending.value = false;
   autosave.clear();
 }
@@ -195,7 +195,6 @@ function clearScriptDraft(): void {
  * 调 `commitScriptId()`。
  */
 function createScriptDraft(): void {
-  legacyMigrationId.value = "";
   const draft = emptyScriptDraft(NEW_SCRIPT_STUB);
   editingTask.value = draft;
   scriptIdPending.value = true;
@@ -220,7 +219,7 @@ function commitScriptId(): void {
 }
 
 /** 打开脚本编辑器：无参 = 新建草稿，带参 = 载入已保存脚本 */
-async function showScriptEditor(taskId?: string): Promise<void> {
+async function showScriptEditor(taskId?: string, signal?: AbortSignal): Promise<void> {
   // 换编辑对象：上一份草稿在途的改动先补发（不 await——打开必须立刻发生；那一发
   // 以 detached 方式落盘，不会回头改这份新草稿的基线）
   void autosave.flush("switch");
@@ -229,25 +228,26 @@ async function showScriptEditor(taskId?: string): Promise<void> {
     return;
   }
   if (!availableBinaries.value.length) await fetchAvailableBinaries();
-  legacyMigrationId.value = "";
+  if (signal?.aborted) return;
   try {
-    const data = await scriptsApi.get(taskId);
+    const data = await scriptsApi.get(taskId, signal);
+    if (signal?.aborted) return;
     const draft = scriptDraftFromServer(data, availableBinaries.value);
     if (taskId.includes(".")) {
       // 文件名含点号无法作为任务 ID；保留原文件直到新 ID 保存成功。
-      legacyMigrationId.value = taskId;
+      draft._legacyMigrationId = taskId;
       draft.id = "";
       draft._isNew = true;
       scriptIdPending.value = true;
     } else {
-      legacyMigrationId.value = "";
       scriptIdPending.value = false;
     }
     editingTask.value = draft;
     // 迁移草稿的新 ID 在磁盘上不存在；即使载荷的名称没变，确认 ID 后也必须创建新文件。
-    if (legacyMigrationId.value) autosave.markUnsaved();
+    if (draft._legacyMigrationId) autosave.markUnsaved();
     else autosave.markBaseline(draft);
   } catch (error) {
+    if (signal?.aborted) return;
     frontendLogger.error("scripts", "加载脚本失败: " + taskId, error);
     toastOnly(false, extractApiError(error, "加载脚本失败"));
   }
@@ -471,6 +471,9 @@ export function useScripts() {
     exportingIds,
     lastRunResult,
     autosaveState: autosave.autosaveState,
+    autosaveDisplayState: autosave.displayState,
+    retrySave: autosave.retry,
+    hasUnsavedChanges: autosave.hasUnsavedChanges,
     draftGapsNow,
     scriptIdPending,
     commitScriptId,

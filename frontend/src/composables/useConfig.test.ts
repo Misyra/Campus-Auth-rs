@@ -11,6 +11,7 @@ import { ApiError } from "../api/client";
 import type { AutostartToggleResult } from "../api/types";
 
 const fetchMock = vi.fn();
+const reloadMock = vi.fn(async () => "ok");
 // 显式声明一个参数：否则 vi.fn(async () => ({})) 推断为零参签名，
 // 取 calls[0][0] 会触发 TS2493（类型检查此前因 tsconfig 是 solution 文件而未生效）
 const patchMock = vi.fn(async (_payload: Record<string, unknown>) => ({}));
@@ -36,6 +37,7 @@ const autostartStatusMock = vi.fn(async () => ({
 vi.mock("../api", () => ({
   configApi: {
     fetch: () => fetchMock(),
+    reload: () => reloadMock(),
     patch: (...a: unknown[]) => patchMock(a[0] as Record<string, unknown>),
     patchSection: (...a: unknown[]) =>
       patchSectionMock(a[0] as string, a[1] as Record<string, unknown>),
@@ -64,6 +66,7 @@ async function flushWatch(): Promise<void> {
 
 beforeEach(() => {
   fetchMock.mockReset();
+  reloadMock.mockClear();
   fetchMock.mockResolvedValue({
     username: "user",
     auth_url: "http://portal.example",
@@ -80,6 +83,61 @@ beforeEach(() => {
 });
 
 describe("dirty 快照比对", () => {
+  it("手动重载只替换确认时未再变化的草稿", async () => {
+    await config.fetchConfig();
+    config.config.monitor.check_interval_seconds = 301;
+    let releaseReload!: (result: string) => void;
+    reloadMock.mockImplementationOnce(() => new Promise((resolve) => { releaseReload = resolve; }));
+    const reloading = config.fetchConfig({ reload: true });
+    config.config.monitor.check_interval_seconds = 302;
+    releaseReload("ok");
+
+    expect(await reloading).toBe("skipped");
+    expect(config.config.monitor.check_interval_seconds).toBe(302);
+    expect(config.dirty.value).toBe(true);
+
+    expect(await config.fetchConfig({ reload: true })).toBe("applied");
+    expect(config.config.monitor.check_interval_seconds).toBe(300);
+    expect(config.dirty.value).toBe(false);
+  });
+
+  it("后台读取在途时开始编辑，旧响应不能覆盖草稿", async () => {
+    await config.fetchConfig();
+    let resolveFetch!: (data: unknown) => void;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => { resolveFetch = resolve; }));
+    const pending = config.fetchConfig({ background: true });
+    config.config.monitor.enable_tcp_check = false;
+    resolveFetch({ monitor: { enable_tcp_check: true } });
+    await pending;
+    await flushWatch();
+
+    expect(config.config.monitor.enable_tcp_check).toBe(false);
+    expect(config.dirty.value).toBe(true);
+  });
+
+  it("后台读取不能撤销请求发出后已完成的保存", async () => {
+    await config.fetchConfig();
+    let resolveFetch!: (data: unknown) => void;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => { resolveFetch = resolve; }));
+    const pending = config.fetchConfig({ background: true });
+    config.config.monitor.enable_tcp_check = false;
+    await flushWatch();
+    await config.saveConfig();
+    resolveFetch({ monitor: { enable_tcp_check: true } });
+    await pending;
+
+    expect(config.config.monitor.enable_tcp_check).toBe(false);
+    expect(config.dirty.value).toBe(false);
+  });
+
+  it("后台刷新失败时保留已加载的表单和保存入口", async () => {
+    await config.fetchConfig();
+    fetchMock.mockRejectedValueOnce(new Error("模拟重连读取失败"));
+    await config.fetchConfig({ background: true });
+    expect(config.configLoadFailed.value).toBe(false);
+    expect(config.config.monitor.enable_tcp_check).toBe(true);
+  });
+
   it("旧配置默认直连，检测代理开关可保存并重新加载", async () => {
     await config.fetchConfig();
     expect(config.config.browser.redirect_test_use_proxy).toBe(false);
@@ -179,10 +237,48 @@ describe("dirty 快照比对", () => {
     await config.setLogLevel("INFO");
     await flushWatch();
     expect(config.dirty.value).toBe(true);
-    // 用户撤销编辑后，dirty 仍为 true（快照未包含即时保存的级别变更）
+    // 撤回唯一未提交的编辑后，已即时保存的级别不应再点亮保存。
     config.config.monitor.enable_tcp_check = true;
     await flushWatch();
-    expect(config.dirty.value).toBe(true);
+    expect(config.dirty.value).toBe(false);
+  });
+
+  it("放弃草稿保留已即时保存的字段并丢弃在途回读", async () => {
+    fetchMock.mockResolvedValueOnce({ monitor: { check_interval_seconds: 300 }, browser: { pure_mode: true } });
+    await config.fetchConfig();
+    config.config.monitor.check_interval_seconds = 301;
+    let respond!: (data: unknown) => void;
+    fetchMock.mockImplementationOnce(() => new Promise((resolve) => { respond = resolve; }));
+    const delayed = config.fetchConfig();
+    await config.setLogLevel("DEBUG");
+    await config.togglePureMode();
+
+    config.discardConfigDraft();
+    respond({ monitor: { check_interval_seconds: 250 }, browser: { pure_mode: true }, logging: { level: "INFO" } });
+    expect(await delayed).toBe("skipped");
+    expect(config.config.monitor.check_interval_seconds).toBe(300);
+    expect(config.config.logging.level).toBe("DEBUG");
+    expect(config.config.browser.pure_mode).toBe(false);
+    expect(config.dirty.value).toBe(false);
+  });
+
+  it("保存其他设置期间即时修改的日志级别仍能随草稿丢弃保留", async () => {
+    await config.fetchConfig();
+    config.config.monitor.check_interval_seconds = 302;
+    await flushWatch();
+    let release!: (value: Record<string, unknown>) => void;
+    patchSectionMock.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const saving = config.saveConfig();
+    await config.setLogLevel("DEBUG");
+    release({});
+    await saving;
+    expect(config.dirty.value).toBe(false);
+
+    config.config.monitor.check_interval_seconds = 303;
+    config.discardConfigDraft();
+    expect(config.config.monitor.check_interval_seconds).toBe(302);
+    expect(config.config.logging.level).toBe("DEBUG");
+    expect(config.dirty.value).toBe(false);
   });
 
   it("设置保存只发全局 section，绝不携带方案凭据字段", async () => {
@@ -255,21 +351,24 @@ describe("dirty 快照比对", () => {
     expect(config.config.app_settings.management_password).toBe("from-server");
   });
 
-  it("section 端点 404 时防御性回退全量 PATCH 一次", async () => {
+  it("section 端点 404 时用提交快照回退全量 PATCH 一次", async () => {
     await config.fetchConfig();
     config.config.monitor.enable_tcp_check = false;
     await flushWatch();
 
-    // 过渡期后端未挂载 section 路由（理论上不该发生）：一次性回退全量保存
-    patchSectionMock.mockRejectedValueOnce(new ApiError("not found", 404));
-    await config.saveConfig();
+    let rejectSection!: (error: ApiError) => void;
+    patchSectionMock.mockImplementationOnce(() => new Promise((_, reject) => { rejectSection = reject; }));
+    const saving = config.saveConfig();
+    config.config.monitor.enable_tcp_check = true;
+    rejectSection(new ApiError("not found", 404));
+    await saving;
+
     expect(patchSectionMock).toHaveBeenCalledTimes(1);
     expect(patchMock).toHaveBeenCalledTimes(1);
     const payload = patchMock.mock.calls[0][0] as Record<string, unknown>;
     expect((payload.monitor as Record<string, unknown>).enable_tcp_check).toBe(false);
-    // 回退成功视同保存成功
     expect(config.saveFailed.value).toBe(false);
-    expect(config.dirty.value).toBe(false);
+    expect(config.dirty.value).toBe(true);
   });
 
   it("section 保存失败（非 404）不回退全量，保留 dirty 与失败标记", async () => {
@@ -325,6 +424,39 @@ describe("dirty 快照比对", () => {
     expect(monitorBody.enable_tcp_check).toBe(true);
     expect(config.dirty.value).toBe(false);
     expect(config.saveFailed.value).toBe(false);
+  });
+
+  it("部分保存失败时提示尚未提交的撤回改动", async () => {
+    await config.fetchConfig();
+    const initialNotification = config.config.notification.enabled;
+    config.config.monitor.enable_tcp_check = false;
+    config.config.notification.enabled = !initialNotification;
+    await flushWatch();
+
+    let rejectNotification!: (error: ApiError) => void;
+    let markNotificationStarted!: () => void;
+    const notificationStarted = new Promise<void>((resolve) => { markNotificationStarted = resolve; });
+    patchSectionMock
+      .mockResolvedValueOnce({})
+      .mockImplementationOnce(() => new Promise((_, reject) => {
+        rejectNotification = reject;
+        markNotificationStarted();
+      }));
+    const saving = config.saveConfig();
+    await notificationStarted;
+    config.config.monitor.enable_tcp_check = true;
+    config.config.notification.enabled = initialNotification;
+    await flushWatch();
+    expect(config.dirty.value).toBe(false);
+
+    rejectNotification(new ApiError("invalid notification", 400));
+    await saving;
+    expect(config.dirty.value).toBe(true);
+    expect(config.saveFailed.value).toBe(true);
+    patchSectionMock.mockClear();
+    await config.saveConfig();
+    expect(patchSectionMock.mock.calls.map(([section]) => section)).toEqual(["monitor"]);
+    expect(config.dirty.value).toBe(false);
   });
 
   it("在途编辑不随段载荷外发：后段 PATCH 携带提交快照值而非活值", async () => {
@@ -433,6 +565,18 @@ describe("dirty 快照比对", () => {
     // 后端已关（例如上一次会话关掉的），拉取后表单模型须跟随
     pureModeFetchMock.mockResolvedValue({ enabled: false });
     await config.fetchPureMode(true);
+    expect(config.pureMode.value).toBe(false);
+    expect(config.config.browser.pure_mode).toBe(false);
+  });
+
+  it("重连读回的旧纯净模式不会撤销已经完成的切换", async () => {
+    await config.fetchConfig();
+    let resolveMode!: (value: { enabled: boolean }) => void;
+    pureModeFetchMock.mockImplementationOnce(() => new Promise((resolve) => { resolveMode = resolve; }));
+    const pending = config.fetchPureMode(true);
+    await config.togglePureMode();
+    resolveMode({ enabled: true });
+    await pending;
     expect(config.pureMode.value).toBe(false);
     expect(config.config.browser.pure_mode).toBe(false);
   });

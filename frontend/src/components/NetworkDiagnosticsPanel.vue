@@ -16,10 +16,14 @@ import IconApp from "@/components/common/IconApp.vue";
 import type { IconName } from "@/components/common/IconApp.vue";
 import { diagnosticsApi, extractApiError } from "@/api";
 import type { DiagnosticCheck, DiagnosticReport, DiagnosticStatus } from "@/api/types";
+import { formatLocalDateTime } from "@/utils/formatters";
 
 const running = ref(false);
 const report = ref<DiagnosticReport | null>(null);
+const completedAt = ref("");
 const errorText = ref("");
+const heading = ref<HTMLHeadingElement | null>(null);
+const body = ref<HTMLElement | null>(null);
 /** 导出诊断包进行中（防连点）与失败信息 */
 const exporting = ref(false);
 const exportError = ref("");
@@ -117,15 +121,21 @@ async function startDiagnostics(): Promise<void> {
   if (running.value) return;
   running.value = true;
   errorText.value = "";
-  report.value = null;
-  expandedKeys.value = new Set();
   try {
     report.value = await diagnosticsApi.run();
+    completedAt.value = new Date().toISOString();
   } catch (e) {
     errorText.value = extractApiError(e, "诊断请求失败，请稍后重试");
   } finally {
     running.value = false;
   }
+}
+
+/** 从仪表盘快捷入口定位到进度及结论。 */
+function reveal(): void {
+  if (body.value) body.value.scrollTop = 0;
+  heading.value?.focus({ preventScroll: true });
+  heading.value?.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
 }
 
 /** 诊断包下载文件名：campus-auth-diagnostics-<日期>.zip */
@@ -157,20 +167,24 @@ async function exportBundle(): Promise<void> {
 
 // 仪表盘悬浮工具条的「开始诊断」经模板 ref 调到这里：诊断报告归面板自身状态，
 // 从入口处直接调 API 面板不会展示结果。running 的防连点守卫在 startDiagnostics 内。
-defineExpose({ startDiagnostics });
+defineExpose({ startDiagnostics, reveal, running });
 </script>
 
 <template>
   <div class="card diag-card">
     <div class="card-header">
-      <h2>网络诊断</h2>
+      <h2 ref="heading" tabindex="-1">网络诊断</h2>
     </div>
-    <div class="card-body">
+    <div ref="body" class="card-body">
       <p v-if="!report && !errorText && !running" class="diag-hint">
         对当前网络链路做一次快速体检：本机网卡 → 默认网关 → DNS → 认证门户 → 近期登录失败。
       </p>
 
-      <div v-if="errorText" class="diag-error" role="alert">{{ errorText }}</div>
+      <p v-if="running" class="diag-progress" role="status">正在检查当前网络…</p>
+      <div v-if="errorText" class="diag-error" role="alert">
+        <strong>本次诊断失败</strong>
+        <span>{{ errorText }}</span>
+      </div>
       <div
         v-if="exportError"
         class="diag-error"
@@ -181,6 +195,10 @@ defineExpose({ startDiagnostics });
       </div>
 
       <template v-if="report">
+        <div class="diag-report-meta">
+          <strong>{{ running || errorText ? "上次诊断结果" : "诊断结果" }}</strong>
+          <time :datetime="completedAt">{{ formatLocalDateTime(completedAt) }}</time>
+        </div>
         <div class="diag-verdict" :class="VERDICT_META[report.verdict].cls" data-testid="diag-verdict">
           <strong>{{ VERDICT_META[report.verdict].label }}</strong>
           <span>{{ report.conclusion }}</span>
@@ -202,9 +220,10 @@ defineExpose({ startDiagnostics });
               <span class="diag-check-time">{{ check.elapsed_ms }}ms</span>
               <button
                 v-if="hasDetail(check)"
+                type="button"
                 class="btn btn-sm btn-icon-only diag-detail-toggle"
                 :aria-expanded="isExpanded(check.key)"
-                :aria-label="`展开${check.name}细节`"
+                :aria-label="`${isExpanded(check.key) ? '收起' : '展开'}${check.name}细节`"
                 @click="toggleDetail(check.key)"
               >
                 <IconApp name="chevron-down" :class="{ 'diag-chevron-open': isExpanded(check.key) }" />
@@ -236,7 +255,7 @@ defineExpose({ startDiagnostics });
         @click="startDiagnostics"
       >
         <IconApp :name="running ? 'refresh' : 'activity'" :class="{ spin: running }" />
-        {{ running ? "诊断中..." : "开始诊断" }}
+        {{ running ? "诊断中…" : errorText ? "重试诊断" : report ? "重新诊断" : "开始诊断" }}
       </button>
     </div>
   </div>
@@ -244,20 +263,40 @@ defineExpose({ startDiagnostics });
 
 <style scoped>
 /* 全部走 token，无 [data-theme] 分支：深浅主题由变量定义自动生效 */
-.diag-hint {
+.diag-hint,
+.diag-progress {
   margin: 0;
   color: var(--text-muted);
   font-size: var(--text-sm);
 }
 
+.diag-progress { margin-bottom: var(--space-sm); }
+
 .diag-error {
+  display: grid;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-sm);
   padding: var(--space-sm) var(--space-md);
   border: 1px solid var(--danger-border);
   border-radius: var(--radius-md);
   background: var(--danger-bg);
   color: var(--danger);
   font-size: var(--text-sm);
+  overflow-wrap: anywhere;
 }
+
+.diag-report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-xs) var(--space-sm);
+  margin-bottom: var(--space-xs);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.diag-report-meta time { font-variant-numeric: tabular-nums; }
 
 /* 总结论高亮：按结论着色左边条与文本 */
 .diag-verdict {
@@ -303,6 +342,7 @@ defineExpose({ startDiagnostics });
    就地吸收多余高度（grow 只长不缩，常规报告量不产生滚动）；内容整体超高时由
    card-body 滚动兜底，总结论与贴底操作区保持可见 */
 .diag-checks {
+  container-type: inline-size;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -320,12 +360,14 @@ defineExpose({ startDiagnostics });
 
 .diag-check-head {
   display: grid;
+  grid-template-areas: "status name summary time toggle";
   grid-template-columns: auto auto minmax(0, 1fr) auto auto;
   gap: var(--space-sm);
   align-items: center;
 }
 
 .diag-check-status {
+  grid-area: status;
   display: inline-flex;
   color: var(--text-muted);
 }
@@ -335,12 +377,14 @@ defineExpose({ startDiagnostics });
 .diag-status--fail .diag-check-status { color: var(--danger); }
 
 .diag-check-name {
+  grid-area: name;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
 }
 
 .diag-check-summary {
+  grid-area: summary;
   color: var(--text-secondary);
   font-size: var(--text-sm);
   overflow: hidden;
@@ -349,13 +393,30 @@ defineExpose({ startDiagnostics });
 }
 
 .diag-check-time {
+  grid-area: time;
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 
+.diag-detail-toggle { grid-area: toggle; }
+
 .diag-detail-toggle .diag-chevron-open {
   transform: rotate(180deg);
+}
+
+@container (max-width: 420px) {
+  .diag-check-head {
+    grid-template-areas: "status name time toggle" ". summary summary summary";
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    row-gap: var(--space-xs);
+  }
+
+  .diag-check-name,
+  .diag-check-summary {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 .diag-check-details {

@@ -24,8 +24,7 @@ pub trait BridgeApi: Send + Sync {
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<IpcResponse, BridgeError>;
-    /// 持久自动登录命令通道：派发 `profile_auto_login`（浏览器渠道 +
-    /// `persistent_session_enabled` 方案的登录执行器）。
+    /// 持久自动登录命令通道：派发 `profile_auto_login`（全局持久会话开启时的浏览器登录执行器）。
     ///
     /// 命令级预算固定为 [`super::PERSISTENT_AUTO_LOGIN_TIMEOUT`]（满足 Worker
     /// 契约 `rust_timeout_ms` ≥45s 口径）；cancel_id 由调用方置于 `params`
@@ -75,7 +74,7 @@ pub trait BridgeApi: Send + Sync {
     }
     /// 活跃配置会话的归属记录（`None` = 本地无记录）。
     ///
-    /// 占用互斥以 Worker 为权威，本记录仅供 stop 端点做**方案归属**校验
+    /// 占用互斥以 Worker 为权威，本记录供控制台恢复操作以及 stop 端点校验归属
     /// （见 [`super::session::ConfigSessionOwner`]）。默认实现返回 `None`，
     /// 供内存 mock 等实现复用。
     fn config_session_owner(&self) -> Option<super::session::ConfigSessionOwner> {
@@ -84,11 +83,8 @@ pub trait BridgeApi: Send + Sync {
     /// 记录活跃配置会话归属（start 成功后调用；覆盖旧记录）。
     /// 默认实现为 no-op，供内存 mock 等实现复用。
     fn set_config_session_owner(&self, _owner: super::session::ConfigSessionOwner) {}
-    /// 取走活跃配置会话归属记录（stop 结算后调用）。默认实现返回 `None`，
-    /// 供内存 mock 等实现复用。
-    fn take_config_session_owner(&self) -> Option<super::session::ConfigSessionOwner> {
-        None
-    }
+    /// 清除已结算的配置会话归属。默认实现不保存归属。
+    fn clear_config_session_owner(&self, _session_id: &str) {}
     /// 强制回收当前 Worker（kill 子进程并标记 Error，下次请求重新 spawn）。
     async fn force_recycle(&self);
     /// 归属感知的强制回收：仅当会话槽位**未被其他请求占用**时才强杀 Worker。
@@ -158,8 +154,8 @@ impl BridgeApi for BridgeSupervisor {
         self.config_session.set(owner);
     }
 
-    fn take_config_session_owner(&self) -> Option<super::session::ConfigSessionOwner> {
-        self.config_session.take()
+    fn clear_config_session_owner(&self, session_id: &str) {
+        self.config_session.clear_if_current(session_id);
     }
 
     fn debug_session_active(&self) -> bool {

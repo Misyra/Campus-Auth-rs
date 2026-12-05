@@ -100,6 +100,8 @@ pub struct InstallProgress {
 /// 全局状态快照
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusSnapshot {
+    /// 状态管理器本次运行的标识，重建后重新生成。
+    pub runtime_id: String,
     /// 快照单调版本号（每次 merge +1）
     ///
     /// 前端据此判断状态新旧：`uptime_seconds` 仅秒级精度，同一秒内的多次
@@ -167,6 +169,7 @@ pub struct StatusSnapshot {
 impl Default for StatusSnapshot {
     fn default() -> Self {
         Self {
+            runtime_id: String::new(),
             snapshot_version: 0,
             engine_state: EngineState::Stopped,
             cooling_down: false,

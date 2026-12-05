@@ -9,7 +9,7 @@
 import { describe, it, expect, vi, beforeAll } from "vitest";
 import type { LogEntry } from "../api/types";
 
-// systemApi.fetchLogs 不发真实请求；默认返回空数组即完成"历史替换"初始化。
+// systemApi.fetchLogs 不发真实请求，默认返回空历史以完成初始化。
 // 竞态用例用 mockImplementationOnce 换成挂起的 Promise。
 const fetchLogsMock = vi.fn(async () => [] as LogEntry[]);
 
@@ -77,7 +77,7 @@ describe("实时追加与去重", () => {
     logs.appendLogs([entry(401), entry(402), entry(403)], false);
     await flush();
     expect(logs.newLogCount.value).toBe(3);
-    logs.newLogCount.value = 0;
+    logs.markAtBottom();
   });
 
   it("回到底部时 markAtBottom 清零计数", async () => {
@@ -124,12 +124,48 @@ describe("过滤", () => {
     logs.logFilter.source = "";
   });
 
+  it("新消息只统计当前筛选可见的日志，切换筛选可以重新显示未读项", async () => {
+    logs.logFilter.source = "frontend";
+    logs.appendLogs([
+      entry(6, "前端新记录", "WARN", "frontend"),
+      entry(7, "后端新记录", "ERROR", "backend"),
+    ], false);
+    await flush();
+    expect(logs.newLogCount.value).toBe(1);
+    logs.logFilter.level = "ERROR";
+    expect(logs.newLogCount.value).toBe(0);
+    logs.logFilter.source = "";
+    expect(logs.newLogCount.value).toBe(1);
+    logs.logFilter.level = "";
+    expect(logs.newLogCount.value).toBe(2);
+    logs.markAtBottom();
+    expect(logs.newLogCount.value).toBe(0);
+  });
+
   it("搜索不区分大小写（防抖 300ms 后生效）", async () => {
     logs.logFilter.search = "TIMEOUT";
     await new Promise((r) => setTimeout(r, 350));
     expect(logs.filteredLogs.value.map((l) => l.seq)).toEqual([2]);
     logs.logFilter.search = "";
     await new Promise((r) => setTimeout(r, 350));
+  });
+
+  it("清空关键词立即恢复日志，并取消尚未应用的搜索", async () => {
+    vi.useFakeTimers();
+    try {
+      const all = logs.logs.length;
+      logs.logFilter.search = "timeout";
+      await vi.advanceTimersByTimeAsync(300);
+      expect(logs.filteredLogs.value.map((row) => row.seq)).toEqual([2]);
+      logs.logFilter.search = "认证";
+      logs.logFilter.search = "";
+      expect(logs.filteredLogs.value).toHaveLength(all);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(logs.filteredLogs.value).toHaveLength(all);
+    } finally {
+      logs.logFilter.search = "";
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -143,7 +179,69 @@ describe("clearLogs", () => {
   });
 });
 
-describe("历史替换期间的实时日志（P3 回归）", () => {
+describe("日志历史与实时流合并", () => {
+  it("关闭文件日志时，刷新后保留已收到的实时记录和未读计数", async () => {
+    logs.clearLogs();
+    logs.appendLogs([entry(5990, "仅实时可见")], false);
+    await flush();
+
+    fetchLogsMock.mockResolvedValueOnce([]);
+    await logs.fetchLogs(true);
+    expect(logs.logs.map((log) => log.message)).toEqual(["仅实时可见"]);
+    expect(logs.newLogCount.value).toBe(1);
+  });
+
+  it("部分历史补齐中间记录，保留同一秒重复发生的实时事件", async () => {
+    logs.clearLogs();
+    const early = entry(6001, "开始");
+    const live = entry(6003, "检测成功");
+    logs.appendLogs([early, live, { ...live, seq: 6004 }]);
+    await flush();
+
+    fetchLogsMock.mockResolvedValueOnce([{ ...early, seq: 6101 }, entry(6002, "断开期间的记录"), { ...live, seq: 6103 }]);
+    await logs.fetchLogs(true);
+    logs.appendLogs([live]);
+    await flush();
+    expect(logs.logs.map((log) => log.message)).toEqual(["开始", "断开期间的记录", "检测成功", "检测成功"]);
+    expect(logs.logs.map((log) => log.seq)).toEqual([6001, 6002, 6003, 6004]);
+  });
+
+  it("重连后接受新连接复用的日志序号", async () => {
+    logs.clearLogs();
+    logs.appendLogs([entry(1, "重连前")]);
+    await flush();
+    logs.resetRealtimeLogDedup();
+    logs.appendLogs([entry(1, "重连后")]);
+    await flush();
+    expect(logs.logs.map((log) => log.message)).toEqual(["重连前", "重连后"]);
+  });
+
+  it("旧请求迟到时保留最近一次刷新结果", async () => {
+    logs.clearLogs();
+    let resolveOlder!: (entries: LogEntry[]) => void;
+    fetchLogsMock.mockImplementationOnce(() => new Promise((resolve) => { resolveOlder = resolve; }));
+    const older = logs.fetchLogs(true);
+    fetchLogsMock.mockResolvedValueOnce([entry(6000, "更新的刷新结果")]);
+    await logs.fetchLogs(true);
+    resolveOlder([entry(5999, "过时的刷新结果")]);
+    await older;
+    expect(logs.logs.map((log) => log.message)).toEqual(["更新的刷新结果"]);
+    expect(logs.loading.value).toBe(false);
+  });
+
+  it("清空视图后丢弃在途历史，实时流继续追加", async () => {
+    let resolveHistory!: (entries: LogEntry[]) => void;
+    fetchLogsMock.mockImplementationOnce(() => new Promise((resolve) => { resolveHistory = resolve; }));
+    const loading = logs.fetchLogs(true);
+    expect(logs.loading.value).toBe(true);
+    logs.clearLogs();
+    logs.appendLogs([entry(6002, "清空后的实时日志")]);
+    resolveHistory([entry(6001, "清空前的日志")]);
+    await loading;
+    expect(logs.logs.map((log) => log.message)).toEqual(["清空后的实时日志"]);
+    expect(logs.loading.value).toBe(false);
+  });
+
   it("清空后刷新：请求在途时到达的实时日志不得被丢弃", async () => {
     // 用户点过「清空」→ logs 为空 → seq 基准退化为 0（这是缺陷的触发前提）
     logs.clearLogs();

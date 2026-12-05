@@ -259,6 +259,60 @@ def test_seed_then_auto_login_full_chain(tmp_path, mock_portal):
     assert any(e["method"] == "GET" and e["path"] == "/success" for e in phase)
 
 
+def test_record_click_separately_and_reuse_browser_login(tmp_path, mock_portal, monkeypatch):
+    """模拟手动登录、单击录制、凭记住密码回放，以及 Cookie 放行时跳过点击。"""
+    base_url, log = mock_portal
+    udd = tmp_path / "udd-click-only"
+    _seed_portal_login(udd, base_url, keep_session_cookie=False)
+    launch = WorkerCore._launch_persistent_context
+
+    async def launch_headless(self, **options):
+        return await launch(self, **{**options, "headless": True})
+
+    monkeypatch.setattr(WorkerCore, "_launch_persistent_context", launch_headless)
+
+    async def record_click():
+        core = WorkerCore()
+        started = await core.handle_profile_session_start({
+            "user_data_dir": str(udd),
+            "portal_url": f"{base_url}/login",
+            "click_only": True,
+        })
+        session = core._profile_session
+        try:
+            page = session.page
+            await page.fill("#password", "临时输入")
+            await page.fill("#password", "seedpass")
+            await page.select_option("#isp", "telecom")
+            await page.click("#login-btn")
+            await page.wait_for_url(f"{base_url}/success")
+            await session.context.clear_cookies()
+            return await core.handle_profile_session_stop({"session_id": started["session_id"]})
+        finally:
+            await core.close_profile_session()
+
+    result = asyncio.run(record_click())
+    actions = result["recorded_actions"]
+    assert len(actions) == 1
+    assert actions[0]["type"] == "click"
+    assert actions[0]["selector"] == "#login-btn"
+    assert "value" not in actions[0]
+
+    mark = len(log)
+    _, replay = _run_auto_login(udd, f"{base_url}/login", actions, optional_click=True)
+    assert replay["outcome"] == Outcome.SUCCESS.value
+    posts = [item for item in _logged_after(log, mark) if item["method"] == "POST"]
+    assert len(posts) == 1
+    assert posts[0]["body"]["username"] == "seeduser"
+    assert posts[0]["body"]["password"] == "seedpass"
+
+    mark = len(log)
+    _, reused = _run_auto_login(udd, f"{base_url}/login", actions, optional_click=True)
+    assert reused["outcome"] == Outcome.SUCCESS.value
+    assert "登录按钮未出现" in reused["message"]
+    assert not any(item["method"] == "POST" for item in _logged_after(log, mark))
+
+
 def test_empty_actions_with_session_cookie_reaches_success(tmp_path, mock_portal):
     """用例 ②：空 recorded_actions + 已有会话 cookie → 门户直接放行到成功页。"""
     base_url, log = mock_portal

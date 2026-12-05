@@ -145,7 +145,13 @@ fn route_table() -> Vec<(&'static str, &'static str, RouteBuilder)> {
         ("POST", "/api/profiles/auto-switch", || {
             post(routes::profiles::auto_switch)
         }),
-        // 配置会话（持久浏览器 + 交互录制）：start/stop 编排录制的取回与写盘
+        ("GET", "/api/browser/persistent-session", || {
+            get(routes::profiles::get_persistent_browser_session)
+        }),
+        ("PUT", "/api/browser/persistent-session", || {
+            put(routes::profiles::set_persistent_browser_session)
+        }),
+        // 配置会话按方案选择门户，开关和录制写入全局设置。
         ("POST", "/api/profiles/{id}/config-session/start", || {
             post(routes::profiles::start_config_session)
         }),
@@ -224,6 +230,9 @@ fn route_table() -> Vec<(&'static str, &'static str, RouteBuilder)> {
         }),
         ("POST", "/api/scheduler/jobs", || {
             post(routes::scheduler::create_job)
+        }),
+        ("PUT", "/api/scheduler/order", || {
+            put(routes::scheduler::save_display_order)
         }),
         ("PUT", "/api/scheduler/jobs/{id}", || {
             put(routes::scheduler::update_job)

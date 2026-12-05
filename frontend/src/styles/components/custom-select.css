@@ -30,18 +30,21 @@
   align-items: center;
 }
 
+.custom-select-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
 .custom-select-trigger:hover {
   background: var(--bg-glass-heavy);
   border-color: var(--border-hover);
 }
 
-.custom-select.open .custom-select-trigger {
+.custom-select.open .custom-select-trigger,
+.custom-select-trigger[data-state="open"] {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.12), 0 0 16px rgba(var(--accent-rgb), 0.06);
-}
-
-.custom-select-placeholder {
-  color: var(--text-muted);
 }
 
 .custom-select-value {
@@ -49,6 +52,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.custom-select-placeholder,
+.custom-select-trigger[data-placeholder] .custom-select-value {
+  color: var(--text-muted);
 }
 
 .custom-select-arrow {
@@ -63,7 +71,8 @@
   pointer-events: none;
 }
 
-.custom-select.open .custom-select-arrow {
+.custom-select.open .custom-select-arrow,
+.custom-select-trigger[data-state="open"] .custom-select-arrow {
   transform: translateY(-50%) rotate(180deg);
   opacity: 1;
 }
@@ -89,6 +98,18 @@
   animation: cs-dropdown-enter var(--dur-fast) var(--ease-out);
 }
 
+/* 浮层由 Reka 定位。层级与弹窗遮罩相同，菜单节点位于遮罩之后。 */
+.custom-select-dropdown--floating {
+  position: relative;
+  inset: auto;
+  z-index: var(--z-top);
+  display: flex;
+  flex-direction: column;
+  width: var(--reka-select-trigger-width);
+  max-height: min(250px, var(--reka-select-content-available-height));
+  overflow: hidden;
+}
+
 @keyframes cs-dropdown-enter {
   from {
     opacity: 0;
@@ -101,6 +122,10 @@
 }
 
 .custom-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
   padding: var(--space-sm) 12px;
   border-radius: calc(var(--radius-md) - 4px);
   color: var(--text-primary);
@@ -110,20 +135,34 @@
   user-select: none;
 }
 
-.custom-select-option:not(.disabled):hover,
-.custom-select-option.active {
-  background: var(--bg-glass-heavy);
+.custom-select-option-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
-.custom-select-option.selected {
+.custom-select-option-check {
+  flex-shrink: 0;
+}
+
+.custom-select-option:focus-visible {
+  outline-offset: -2px;
+}
+
+.custom-select-option:is(.selected, [data-state="checked"]) {
   background: rgba(var(--accent-rgb), 0.12);
   color: var(--accent-text, var(--accent));
+  font-weight: 600;
 }
 
 .custom-select-option.disabled {
   color: var(--text-muted);
   cursor: not-allowed;
   opacity: 0.55;
+}
+
+/* 鼠标悬停或键盘移到其他选项时，已选项的底色和对勾保持稳定。 */
+.custom-select-option:not(.disabled, .selected, [data-state="checked"]):is(:hover, .active, [data-highlighted]) {
+  background: var(--bg-hover);
 }
 
 /* 筛选场景的紧凑样式（日志工具栏 / AI 空闲超时等行内过滤器）；表单场景用默认 42px 高 */
@@ -149,12 +188,6 @@
 .custom-select.compact .custom-select-option {
   padding: 6px 10px;
   font-size: var(--text-sm);
-}
-
-.custom-select.disabled .custom-select-trigger {
-  opacity: 0.5;
-  cursor: not-allowed;
-  pointer-events: none;
 }
 
 .custom-select.disabled .custom-select-arrow {

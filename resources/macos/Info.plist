@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.misyra.campus-auth</string>
+    <key>CFBundleName</key>
+    <string>认证喵</string>
+    <key>CFBundleExecutable</key>
+    <string>campus-auth</string>
+    <key>NSLocationUsageDescription</key>
+    <string>认证喵只读取当前连接的 Wi-Fi 名称，用于匹配校园网方案。</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>认证喵只读取当前连接的 Wi-Fi 名称，用于匹配校园网方案。</string>
+</dict>
+</plist>

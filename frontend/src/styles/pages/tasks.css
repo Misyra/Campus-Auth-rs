@@ -89,6 +89,8 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-md);
+  min-width: 0;
+  container: task-list / inline-size;
 }
 
 .tsk-toolbar {
@@ -96,6 +98,26 @@
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-sm);
+}
+
+.tsk-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-sm);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.tsk-login-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.tsk-login-tools-narrow {
+  display: none;
 }
 
 /* 标题吃掉左侧余量把工具组推到右边；**不下边距**——它是 flex 行里的一项，
@@ -112,22 +134,58 @@
 
 /* 搜索框弹性：固定 240px 在窄窗口里会和后面的按钮组抢宽（换行后仍占满一行） */
 .tsk-search {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
   flex: 1 1 180px;
   min-width: 140px;
   max-width: 260px;
-  padding: var(--space-sm) 11px;
+  min-height: 36px;
+  padding-inline: 10px 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   background: var(--bg-glass-light);
-  color: var(--text-primary);
-  font-size: var(--text-md);
+  color: var(--text-muted);
   transition: border-color var(--dur-base) var(--ease-out);
 }
 
-.tsk-search:focus-visible {
-  outline: none;
+.tsk-search:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.12);
+}
+
+.tsk-search > .icon-sm {
+  flex-shrink: 0;
+}
+
+.tsk-search input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-sm) 0;
+  outline: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-md);
+}
+
+.tsk-search button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.tsk-search button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 /* 表格卡**不裁切**：行尾 ⋯ 菜单是绝对定位元素，`overflow: hidden` 会把最后几行的
@@ -146,31 +204,23 @@
   table-layout: fixed;
 }
 
-/* 列宽口径三面板统一：同一列在任何面板里都落在同一个 x 位置，切子页时表格不跳形。
-   比例列用百分比、固定列用 px；`tsk-col-flex` 是"吃剩余空间"的那一列（直连任务的
-   请求列）。浏览器任务与脚本列表已把描述并进名称格，由各自的 scoped 规则把
-   **名称列**改成 auto 来吃剩余宽度。单表要分叉名称列宽度时改走 `--tsk-col-name-w`
-   变量（如 HTTP 面板 24%），不在 scoped 里改写共享值（判据见 index.css 文件头）。 */
-.tsk-table col.tsk-col-drag { width: 44px; }
-.tsk-table col.tsk-col-name { width: var(--tsk-col-name-w, 20%); }
+/* 排序、名称和操作沿用同一列宽，类别专属信息在中间列展示。 */
+.tsk-table col.tsk-col-drag { width: var(--tsk-drag-width, 56px); }
+.tsk-table col.tsk-col-name { width: auto; }
 .tsk-table col.tsk-col-id { width: 14%; }
-.tsk-table col.tsk-col-flex { width: auto; }
+.tsk-table col.tsk-col-request { width: 18%; }
 .tsk-table col.tsk-col-bind { width: 13%; }
 .tsk-table col.tsk-col-binary { width: 11%; }
 .tsk-table col.tsk-col-mtime { width: 10%; }
 .tsk-table col.tsk-col-actions { width: 132px; }
 
-/* 弹性列的单元格/表头标记（与 `.tsk-col-flex` 成对，命名随其余 `tsk-cell-*`）。
-   它此前是个**幽灵类**：模板里挂了两处（`<th>` 与 `<td>`），全仓却没有 `.tsk-cell-flex`
-   规则——于是"请求"这一格拿不到任何单元格级约束。auto 列在有长 URL 的内容下会被
-   自动最小尺寸顶开，故这里补上 min-width: 0（与 `.tsk-cell-ellipsis` 同源的守卫）。 */
-.tsk-table .tsk-cell-flex {
-  min-width: 0;
+.tsk-name-sub.tsk-request-narrow {
+  display: none;
 }
 
 .tsk-table th {
   text-align: left;
-  padding: 12px var(--space-md);
+  padding: 12px var(--tsk-cell-inline, var(--space-md));
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-muted);
@@ -186,7 +236,7 @@
 
 .tsk-table td {
   /* 行高加大：列表是页面主体，行距太密显得单薄 */
-  padding: var(--space-md);
+  padding: var(--space-md) var(--tsk-cell-inline, var(--space-md));
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
   /* 悬停过渡跟随底色（底色画在单元格上，见下） */
@@ -206,6 +256,11 @@
 .tsk-table tbody tr:hover td {
   background: var(--bg-hover);
 }
+
+/* 悬停行内标出插入位置，松手后保存。 */
+.tsk-table tbody tr.dragging { opacity: 0.5; }
+.tsk-table tbody tr.tsk-drop-before td { box-shadow: inset 0 2px var(--accent); }
+.tsk-table tbody tr.tsk-drop-after td { box-shadow: inset 0 -2px var(--accent); }
 
 /* 圆角补偿：卡片不再裁切，由首尾单元格把圆角带出来。
    表头不再铺底色（见上），故只有"会被染色的那一行"需要圆角——即悬停时的最后一行；
@@ -337,9 +392,17 @@
   text-align: center;
 }
 
+.tsk-table .tsk-actions {
+  padding-inline: 4px;
+}
+
 /* 拖拽柄列：居中且不触发「点行进编辑」 */
 .tsk-drag-cell {
   text-align: center;
+}
+
+.tsk-table td.tsk-drag-cell {
+  padding: var(--space-xs);
 }
 
 .tsk-foot {
@@ -381,7 +444,7 @@
   box-shadow: var(--shadow-float);
 }
 
-.tsk-menu button {
+.tsk-menu :is(button, a) {
   padding: 6px var(--space-sm);
   border: none;
   border-radius: var(--radius-sm);
@@ -389,6 +452,7 @@
   color: var(--text-primary);
   font-size: var(--text-md);
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
   transition: background var(--dur-base) var(--ease-out);
 }
@@ -399,7 +463,7 @@
   cursor: default;
 }
 
-.tsk-menu button:hover:not(:disabled) {
+.tsk-menu :is(button, a):hover:not(:disabled) {
   background: var(--bg-hover);
 }
 
@@ -476,7 +540,15 @@
   color: var(--text-primary);
 }
 
-/* 自动保存状态字：圆点 + 文案，四态共用一个类（saving / saved / error） */
+/* 状态提示和重试入口一同随编辑栏换行。 */
+.tsk-save-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+
 .tsk-autosave {
   display: inline-flex;
   align-items: center;
@@ -490,17 +562,21 @@
   content: "";
   width: 7px;
   height: 7px;
+  flex: none;
   border-radius: 50%;
   background: rgba(var(--slate-rgb), 0.5);
   transition: background var(--dur-base) var(--ease-out);
 }
 
-.tsk-autosave.saving {
+.tsk-autosave:is(.pending, .saving) {
   color: var(--warning-text);
 }
 
-.tsk-autosave.saving::before {
+.tsk-autosave:is(.pending, .saving)::before {
   background: var(--warning);
+}
+
+.tsk-autosave.saving::before {
   animation: tsk-autosave-pulse 1s ease-in-out infinite;
 }
 
@@ -623,47 +699,122 @@
   gap: var(--space-xs);
 }
 
-/* ---- 窄屏降级 ----
-   「最近修改」先让位（信息量最低、可从字段速查与文件系统另取）；≤768px 再让
-   绑定与 ID。弹性的描述 / 请求地址列始终保留——它才是辨识一行的那一列。
+/* ---- 按任务列表可用宽度调整 ----
+   先将请求信息并入名称列并收起修改时间，再收起 ID 和绑定等次要列。
+   容器宽度包含侧栏占用宽度的影响，避免窄窗口展开侧栏后压缩名称列。
    `col` 与对应单元格必须成对隐藏：fixed 布局下只藏单元格会留下一条空列。 */
-@media (max-width: 1100px) {
+@container task-list (max-width: 960px) {
+  .tsk-login-tools { display: none; }
+  .tsk-login-tools-narrow { display: block; }
+
+  .tsk-table col.tsk-col-request,
+  .tsk-table .tsk-cell-request,
   .tsk-table col.tsk-col-mtime,
   .tsk-table .tsk-cell-mtime {
     display: none;
   }
 
+  .tsk-name-sub.tsk-request-description { display: none; }
+  .tsk-name-sub.tsk-request-narrow { display: block; }
+}
+
+@media (max-width: 1100px) {
   .tsk-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (max-width: 768px) {
+@container task-list (max-width: 760px) {
+  .tsk-toolbar-actions .tsk-search {
+    flex-basis: 150px;
+  }
+
+  .tsk-toolbar-actions .btn-sm {
+    padding-inline: var(--space-sm);
+  }
+
   .tsk-table col.tsk-col-bind,
   .tsk-table .tsk-cell-bind,
   .tsk-table col.tsk-col-binary,
-  .tsk-table .tsk-cell-binary,
+  .tsk-table .tsk-cell-binary {
+    display: none;
+  }
+}
+
+@container task-list (max-width: 650px) {
   .tsk-table col.tsk-col-id,
   .tsk-table .tsk-cell-id {
     display: none;
   }
 }
 
+@container task-list (max-width: 560px) {
+  .tsk-toolbar-actions {
+    column-gap: var(--space-xs);
+  }
+
+  .tsk-toolbar-actions .btn-sm {
+    min-height: 40px;
+  }
+
+  .tsk-table { --tsk-cell-inline: 10px; }
+  .tsk-table col.tsk-col-actions { width: 84px; }
+
+  .tsk-table .tsk-actions .btn-icon-only {
+    min-height: 36px;
+    min-width: 36px;
+  }
+
+  .tsk-table .tsk-name {
+    display: -webkit-box;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .tsk-table .tsk-row-shortcut {
+    display: none;
+  }
+
+  .tsk-foot {
+    flex-wrap: wrap;
+  }
+
+  .tsk-foot-hint,
+  .tsk-foot > .tsk-spacer {
+    display: none;
+  }
+}
+
+@container task-list (max-width: 420px) {
+  .tsk-toolbar-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .tsk-toolbar-actions .tsk-search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
 
 /* 旧主从两栏（`.tlist-*`，方案 A）随三面板迁移方案 G 一并退役；`.tasks-grid` /
    `.help-tip` / `.help-content` / `.task-editor*` 已无引用后删除。
    下方 `.task-list` / `.task-item` / `.task-info` / `.task-desc` / `.task-actions`
    （原「定时任务」页的卡片列表）也已随该页改用本文件的 `tsk-*` 表格版式删除；
-   只留 `.task-drag-handle`——三面板的拖拽柄仍在用。 */
+   四类列表共用下面的排序控件。 */
 
 /* 拖拽样式 */
 .task-drag-handle {
+  display: inline-grid;
+  grid-row: 1 / span 2;
+  place-items: center;
   cursor: grab;
   color: var(--text-muted);
   padding: var(--space-xs);
   border-radius: var(--radius-xs);
   transition: color var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out);
-  flex-shrink: 0;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -677,16 +828,21 @@
    真实 button 键盘可达，与拖拽柄同组放行首。列表数据由 useDragSort.moveBy 移动，
    与拖拽共用同一份顺序语义与持久化载荷。 */
 .tsk-order-group {
-  display: inline-flex;
+  display: inline-grid;
+  grid-template-columns: auto 24px;
   align-items: center;
-  gap: 2px;
+  column-gap: 2px;
+  vertical-align: middle;
 }
 
 .tsk-order-btn {
   display: inline-flex;
+  grid-column: 2;
   align-items: center;
   justify-content: center;
-  padding: var(--space-xs);
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: none;
   border-radius: var(--radius-xs);
   background: transparent;
@@ -695,8 +851,12 @@
   transition: color var(--dur-base) var(--ease-out), background var(--dur-base) var(--ease-out);
 }
 
+.tsk-order-up { grid-row: 1; }
+.tsk-order-down { grid-row: 2; }
+.tsk-order-btn:only-of-type { grid-row: 1 / span 2; }
+
 .tsk-order-btn:disabled {
-  opacity: 0.35;
+  opacity: 0.5;
   cursor: default;
 }
 
@@ -705,14 +865,35 @@
   background: var(--bg-hover);
 }
 
-/* 拖拽中的那一行：整行弱化，作为"正在被移动"的反馈
-   （原 `.task-item.dragging` 的等价物；列表从卡片改成表格后一度丢失了这个反馈）。
-   刻意不做"落点指示线"：本列表是**实时交换**模型（拖过中线即换位），行本身已经在动，
-   再画一条插入线反而与看到的位置打架。 */
-.tsk-table tbody tr.dragging {
-  opacity: 0.5;
-}
+/* 触屏隐藏拖拽柄，给实用的排序箭头更多点击空间。 */
+@media (hover: none) and (pointer: coarse) {
+  .tsk-table {
+    --tsk-drag-width: 44px;
+  }
 
+  .task-drag-handle {
+    display: none;
+  }
+
+  .tsk-order-group {
+    grid-template-columns: 36px;
+  }
+
+  .tsk-order-btn {
+    grid-column: 1;
+    width: 36px;
+    height: 36px;
+  }
+
+  .tsk-table .tsk-actions .btn-icon-only {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .tsk-menu :is(button, a) {
+    min-height: 36px;
+  }
+}
 
 /* ==================== 调试模式（面板 + 步骤 + 截图） ==================== */
 

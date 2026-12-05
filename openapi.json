@@ -166,21 +166,30 @@
    "ConfigSessionStartData": {
     "description": "POST /api/profiles/{id}/config-session/start 响应载荷",
     "properties": {
+     "session_id": {
+      "description": "本次会话标识，用于在结算时确认仍是同一会话。",
+      "type": "string"
+     },
      "started": {
-      "description": "配置浏览器是否已拉起且录制已开启（成功响应恒为 true）",
+      "description": "配置浏览器已拉起（成功响应恒为 true）。",
       "type": "boolean"
      }
     },
     "required": [
-     "started"
+     "started",
+     "session_id"
     ],
     "type": "object"
    },
    "ConfigSessionStartQuery": {
     "description": "POST /api/profiles/{id}/config-session/start 查询参数",
     "properties": {
+     "click_only": {
+      "description": "仅捕获一个登录点击，供浏览器设置使用。",
+      "type": "boolean"
+     },
      "record": {
-      "description": "`true`（缺省）为录制配置会话（注入录制器，stop 可落盘录制）；\n`false` 为**自由浏览**模式：同样拉起 headed 持久浏览器并导航到门户地址，\n但不注入录制器——供已启用持久会话的方案单独打开浏览器手动登录（勾选\n门户「记住密码」），用完直接关窗即结束（幽灵收尾口径与录制会话一致）",
+      "description": "是否启用录制器。自由浏览传 false。",
       "type": "boolean"
      }
     },
@@ -190,7 +199,7 @@
     "description": "POST /api/profiles/{id}/config-session/stop 响应载荷",
     "properties": {
      "persistent_session_enabled": {
-      "description": "方案的持久会话开关：apply=true（缺省）且非 discard 恒为 true（写回后的值），\n其余情况回方案当前值（未写回，不虚报）",
+      "description": "全局持久会话开关的当前值。",
       "type": "boolean"
      },
      "recorded_actions": {
@@ -223,15 +232,22 @@
     "description": "POST /api/profiles/{id}/config-session/stop 查询参数",
     "properties": {
      "apply": {
-      "description": "结算写盘开关（缺省 true）：非 discard 时录制动作写回方案 +\n`persistent_session_enabled=true`（方案编辑器「完成配置」路径）；\n`false` 仅结算会话（关浏览器、取回动作）**不写方案**——任务录制流程\n专用：录制生成浏览器任务不该顺带把方案翻成持久会话。apply=false 时\n「未录制会话拒绝非 discard」守卫放行（本就不写方案，无空录制覆盖面）",
+      "description": "结算写盘开关（缺省 true）：非 discard 时保存一个登录点击。\n`false` 仅结算会话以生成浏览器任务，保留全局录制和开关。apply=false 时\n「未录制会话拒绝非 discard」守卫放行（本就不写全局设置，无空录制覆盖面）",
       "type": [
        "boolean",
        "null"
       ]
      },
      "discard": {
-      "description": "丢弃本次录制：仅关闭浏览器，**不落盘录制、不写方案**（A47 对齐决策：\n「只退出不保存」的显式出口）。录制内容仍回显真实计数与动作数组（信息无害）",
+      "description": "丢弃本次录制：仅关闭浏览器，不写入全局录制或开关（A47 对齐决策：\n「只退出不保存」的显式出口）。录制内容仍回显真实计数与动作数组（信息无害）",
       "type": "boolean"
+     },
+     "session_id": {
+      "description": "发起或恢复时读取的会话标识，用于拒绝迟到的结算操作。",
+      "type": [
+       "string",
+       "null"
+      ]
      }
     },
     "type": "object"
@@ -371,13 +387,18 @@
      "data": {
       "description": "POST /api/profiles/{id}/config-session/start 响应载荷",
       "properties": {
+       "session_id": {
+        "description": "本次会话标识，用于在结算时确认仍是同一会话。",
+        "type": "string"
+       },
        "started": {
-        "description": "配置浏览器是否已拉起且录制已开启（成功响应恒为 true）",
+        "description": "配置浏览器已拉起（成功响应恒为 true）。",
         "type": "boolean"
        }
       },
       "required": [
-       "started"
+       "started",
+       "session_id"
       ],
       "type": "object"
      }
@@ -394,7 +415,7 @@
       "description": "POST /api/profiles/{id}/config-session/stop 响应载荷",
       "properties": {
        "persistent_session_enabled": {
-        "description": "方案的持久会话开关：apply=true（缺省）且非 discard 恒为 true（写回后的值），\n其余情况回方案当前值（未写回，不虚报）",
+        "description": "全局持久会话开关的当前值。",
         "type": "boolean"
        },
        "recorded_actions": {
@@ -1119,6 +1140,10 @@
         "minimum": 0,
         "type": "integer"
        },
+       "runtime_id": {
+        "description": "状态管理器本次运行的标识，快照版本号只在此标识内可比较。",
+        "type": "string"
+       },
        "scheduler_next_fire_at": {
         "description": "调度器下次触发时间（ISO 8601 字符串）",
         "type": [
@@ -1168,6 +1193,7 @@
        }
       },
       "required": [
+       "runtime_id",
        "snapshot_version",
        "engine_state",
        "cooling_down",
@@ -1305,6 +1331,45 @@
     ],
     "type": "object"
    },
+   "DataEnvelope_PersistentBrowserSessionData": {
+    "description": "统一成功响应包装 `{ \"data\": T }`（禁止 `success` 字段）",
+    "properties": {
+     "data": {
+      "description": "全局持久浏览器会话状态。",
+      "properties": {
+       "active_session": {
+        "oneOf": [
+         {
+          "type": "null"
+         },
+         {
+          "$ref": "#/components/schemas/PersistentBrowserActiveSessionData",
+          "description": "可从浏览器设置继续操作的会话。"
+         }
+        ]
+       },
+       "enabled": {
+        "description": "是否启用所有浏览器登录共用的持久会话。",
+        "type": "boolean"
+       },
+       "recorded_count": {
+        "description": "当前全局录制动作数。",
+        "minimum": 0,
+        "type": "integer"
+       }
+      },
+      "required": [
+       "enabled",
+       "recorded_count"
+      ],
+      "type": "object"
+     }
+    },
+    "required": [
+     "data"
+    ],
+    "type": "object"
+   },
    "DataEnvelope_ProfileDetailData": {
     "description": "统一成功响应包装 `{ \"data\": T }`（禁止 `success` 字段）",
     "properties": {
@@ -1338,6 +1403,10 @@
      "data": {
       "description": "POST /api/profiles/detect 响应载荷",
       "properties": {
+       "can_request_wifi_access": {
+        "description": "当前 Web 控制台能否在 Mac 上发起定位授权。",
+        "type": "boolean"
+       },
        "gateway_ip": {
         "description": "检测到的网关 IP（未检测到时为 null）",
         "type": [
@@ -1365,8 +1434,22 @@
          "string",
          "null"
         ]
+       },
+       "wifi_location_access": {
+        "oneOf": [
+         {
+          "type": "null"
+         },
+         {
+          "$ref": "#/components/schemas/WifiLocationAccess",
+          "description": "macOS 读取 Wi-Fi 名称所需的定位授权状态。"
+         }
+        ]
        }
       },
+      "required": [
+       "can_request_wifi_access"
+      ],
       "type": "object"
      }
     },
@@ -3823,6 +3906,10 @@
       "minimum": 0,
       "type": "integer"
      },
+     "runtime_id": {
+      "description": "状态管理器本次运行的标识，快照版本号只在此标识内可比较。",
+      "type": "string"
+     },
      "scheduler_next_fire_at": {
       "description": "调度器下次触发时间（ISO 8601 字符串）",
       "type": [
@@ -3872,6 +3959,7 @@
      }
     },
     "required": [
+     "runtime_id",
      "snapshot_version",
      "engine_state",
      "cooling_down",
@@ -4116,6 +4204,80 @@
     ],
     "type": "object"
    },
+   "PersistentBrowserActiveSessionData": {
+    "description": "浏览器设置页恢复操作需要的会话摘要。",
+    "properties": {
+     "mode": {
+      "$ref": "#/components/schemas/PersistentBrowserSessionMode",
+      "description": "会话操作模式。"
+     },
+     "profile_id": {
+      "description": "启动会话时使用的方案。",
+      "type": "string"
+     },
+     "session_id": {
+      "description": "结算时使用的会话标识。",
+      "type": "string"
+     }
+    },
+    "required": [
+     "profile_id",
+     "session_id",
+     "mode"
+    ],
+    "type": "object"
+   },
+   "PersistentBrowserSessionBody": {
+    "description": "更新全局持久会话开关。",
+    "properties": {
+     "enabled": {
+      "description": "是否启用持久会话。",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "enabled"
+    ],
+    "type": "object"
+   },
+   "PersistentBrowserSessionData": {
+    "description": "全局持久浏览器会话状态。",
+    "properties": {
+     "active_session": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "$ref": "#/components/schemas/PersistentBrowserActiveSessionData",
+        "description": "可从浏览器设置继续操作的会话。"
+       }
+      ]
+     },
+     "enabled": {
+      "description": "是否启用所有浏览器登录共用的持久会话。",
+      "type": "boolean"
+     },
+     "recorded_count": {
+      "description": "当前全局录制动作数。",
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "enabled",
+     "recorded_count"
+    ],
+    "type": "object"
+   },
+   "PersistentBrowserSessionMode": {
+    "description": "浏览器设置可恢复的会话模式。",
+    "enum": [
+     "browse",
+     "click"
+    ],
+    "type": "string"
+   },
    "ProbeDetailsData": {
     "description": "各探测方法的详细结果（`ProbeDetails` 线格式镜像）",
     "properties": {
@@ -4240,13 +4402,6 @@
       "description": "登录密码明文；空串 = 不设独立密码（服务端加密为 `ENC:` 密文存储，响应不回传）",
       "type": "string"
      },
-     "persistent_session_enabled": {
-      "description": "是否启用持久浏览器会话（门户「记住密码」模式）；缺省不启用。\n录制动作（recorded_actions）不进创建/更新通道：它只由配置会话\nstop 端点写回，本字段只承载开关",
-      "type": [
-       "boolean",
-       "null"
-      ]
-     },
      "trigger_url": {
       "description": "自定义重定向触发地址；认证地址留空时生效，空值使用内置默认值",
       "type": [
@@ -4294,6 +4449,10 @@
    "ProfileDetectData": {
     "description": "POST /api/profiles/detect 响应载荷",
     "properties": {
+     "can_request_wifi_access": {
+      "description": "当前 Web 控制台能否在 Mac 上发起定位授权。",
+      "type": "boolean"
+     },
      "gateway_ip": {
       "description": "检测到的网关 IP（未检测到时为 null）",
       "type": [
@@ -4321,8 +4480,22 @@
        "string",
        "null"
       ]
+     },
+     "wifi_location_access": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "$ref": "#/components/schemas/WifiLocationAccess",
+        "description": "macOS 读取 Wi-Fi 名称所需的定位授权状态。"
+       }
+      ]
      }
     },
+    "required": [
+     "can_request_wifi_access"
+    ],
     "type": "object"
    },
    "ProfileImportData": {
@@ -4595,13 +4768,6 @@
      "password": {
       "description": "登录密码明文；空串 = 未修改（保留原密码），非空由服务端加密为 `ENC:` 密文",
       "type": "string"
-     },
-     "persistent_session_enabled": {
-      "description": "是否启用持久浏览器会话（门户「记住密码」模式）；仅显式出现时覆盖。\n\n**录制动作（recorded_actions）刻意不进本请求体**：它是配置会话\nstop 端点写回的编排产物，不是用户手编字段。serde 对未知字段静默\n忽略（无 `deny_unknown_fields`），前端即使把编辑器全文回传也碰不到\n它（守护测试钉住该行为）",
-      "type": [
-       "boolean",
-       "null"
-      ]
      },
      "trigger_url": {
       "description": "自定义重定向触发地址；认证地址留空时生效，空值使用内置默认值",
@@ -4996,6 +5162,22 @@
      "enabled",
      "trigger",
      "schedule_invalid"
+    ],
+    "type": "object"
+   },
+   "SchedulerOrderBody": {
+    "description": "定时任务列表的显示顺序。",
+    "properties": {
+     "order": {
+      "description": "按显示顺序排列的定时任务 ID。",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "order"
     ],
     "type": "object"
    },
@@ -5627,6 +5809,15 @@
      "highest_seen_channel"
     ],
     "type": "object"
+   },
+   "WifiLocationAccess": {
+    "description": "macOS Wi-Fi 名称读取所需的定位授权状态。",
+    "enum": [
+     "required",
+     "requested",
+     "denied"
+    ],
+    "type": "string"
    },
    "WorkerStopData": {
     "description": "POST /api/worker/stop 响应载荷",
@@ -6619,6 +6810,66 @@
     "summary": "GET /api/background/{filename} — 获取背景图",
     "tags": [
      "background"
+    ]
+   }
+  },
+  "/api/browser/persistent-session": {
+   "get": {
+    "operationId": "get_persistent_browser_session",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DataEnvelope_PersistentBrowserSessionData"
+        }
+       }
+      },
+      "description": "全局持久会话状态"
+     }
+    },
+    "summary": "读取开关、录制数量和可继续操作的持久会话。",
+    "tags": [
+     "config"
+    ]
+   },
+   "put": {
+    "operationId": "set_persistent_browser_session",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/PersistentBrowserSessionBody"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DataEnvelope_PersistentBrowserSessionData"
+        }
+       }
+      },
+      "description": "全局持久会话状态"
+     },
+     "500": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      },
+      "description": "保存或重载配置失败"
+     }
+    },
+    "summary": "保存全局持久会话开关。",
+    "tags": [
+     "config"
     ]
    }
   },
@@ -8591,8 +8842,19 @@
   },
   "/api/profiles/detect": {
    "post": {
-    "description": "复用 ProfileService.detect_matching_profile 做网关 IP / WiFi SSID 匹配，\n支持 AND/OR 匹配逻辑。",
+    "description": "复用 ProfileService.detect_matching_profile 做网关 IP / WiFi SSID 匹配，\n网关和 SSID 都填写时须同时匹配。",
     "operationId": "post_api_profiles_detect",
+    "parameters": [
+     {
+      "description": "在回环监听的 macOS 控制台主动请求读取 Wi-Fi 名称所需的定位授权",
+      "in": "query",
+      "name": "request_wifi_access",
+      "required": false,
+      "schema": {
+       "type": "boolean"
+      }
+     }
+    ],
     "responses": {
      "200": {
       "content": {
@@ -8612,7 +8874,7 @@
         }
        }
       },
-      "description": "网关或 SSID 检测失败"
+      "description": "网关和 SSID 检测均失败"
      }
     },
     "summary": "POST /api/profiles/detect — 检测当前网络环境并自动匹配 Profile",
@@ -8993,7 +9255,7 @@
   },
   "/api/profiles/{id}/config-session/start": {
    "post": {
-    "description": "编排口径与登录编排的持久自动登录装配同源：\n- `user_data_dir`：按方案 id 拼接的持久目录（browser_profiles/<id>/），\n  派发前 ensure 创建（持久目录按需创建口径）；\n- `portal_url`：方案浏览器导航有效地址（认证地址回退链，留空时落触发\n  地址，恒非空）；\n- `browser_settings`：整体下发运行时浏览器设置（资源路由 / 直连 / stealth\n  口径对齐 Worker 启动逻辑）。\n\n两种模式（`?record=` 查询参数，缺省 `true`）：\n- **录制配置会话**（缺省）：headed 持久浏览器 + 注入录制器，stop 结算时\n  录制动作与开关写回方案；\n- **自由浏览**（`record=false`）：同样 headed 持久浏览器并导航到门户地址，\n  但不注入录制器——供已启用持久会话的方案单独「打开浏览器」手动登录\n  （勾选门户「记住密码」），用完直接关窗即结束（Worker 幽灵收尾，\n  user_data_dir 原样保留）。该模式要求方案已启用 `persistent_session_enabled`\n  （400 拦截），stop 端点拒绝其非 discard 结算（无录制可落盘）。\n\n占用互斥：Worker 侧同一时刻仅允许一个活跃配置会话（重复 start 回结构化\n错误）；Rust 侧会话矩阵把 `profile_session_start/stop` 归为持久类命令，\n在途登录 / 调试 / 重定向检测期间快速失败（409）。\n\n归属记录：start 成功后把 (session_id, profile_id, record) 记入 Bridge 的\n归属注册表——Worker 不感知方案 id，stop 端点依赖该记录拒绝「把 A 方案\n会话的录制写进 B 方案」与「未录制会话的落盘结算」。\n\n超时回执时延：命令预算（[`crate::bridge::CONFIG_SESSION_START_TIMEOUT`]）\n耗尽后可能附加至多 ~10s 槽位宽限等待（[`crate::bridge::GRACE_WAIT_DURATION`]，\n见该常量处说明）——超时判定成立且槽位由本请求持有时，Bridge 先等 Worker\n自愈释放槽位再返回超时。",
+    "description": "编排口径与登录编排的持久自动登录装配同源：\n- `user_data_dir`：全局持久浏览器目录（browser_profiles/.shared/），\n  派发前 ensure 创建（持久目录按需创建口径）；\n- `portal_url`：方案浏览器导航有效地址（认证地址回退链，留空时落触发\n  地址，恒非空）；\n- `browser_settings`：整体下发运行时浏览器设置（资源路由 / 直连 / stealth\n  口径对齐 Worker 启动逻辑）。\n\n自由浏览（record=false）手动登录并保留浏览器数据。浏览器设置用\nclick_only=true 单独录制登录点击，任务录制沿用缺省的完整录制器。\n\n占用互斥：Worker 侧同一时刻仅允许一个活跃配置会话（重复 start 回结构化\n错误）；Rust 侧会话矩阵把 `profile_session_start/stop` 归为持久类命令，\n在途登录 / 调试 / 重定向检测期间快速失败（409）。\n\n归属记录：start 成功后把 (session_id, profile_id, record) 记入 Bridge 的\n归属注册表——Worker 不感知方案 id，stop 端点依赖该记录拒绝「把 A 方案\n会话的录制写进 B 方案」与「未录制会话的落盘结算」。\n\n超时回执时延：命令预算（[`crate::bridge::CONFIG_SESSION_START_TIMEOUT`]）\n耗尽后可能附加至多 ~10s 槽位宽限等待（[`crate::bridge::GRACE_WAIT_DURATION`]，\n见该常量处说明）——超时判定成立且槽位由本请求持有时，Bridge 先等 Worker\n自愈释放槽位再返回超时。",
     "operationId": "post_api_profiles_id_config_session_start",
     "parameters": [
      {
@@ -9006,9 +9268,18 @@
       }
      },
      {
-      "description": "false 时以自由浏览模式打开持久浏览器（不注入录制器），须先启用持久会话；缺省 true 为录制配置会话",
+      "description": "false 时仅打开浏览器，缺省 true 启用录制器",
       "in": "query",
       "name": "record",
+      "required": true,
+      "schema": {
+       "type": "boolean"
+      }
+     },
+     {
+      "description": "true 时仅录制一个登录点击，要求 record=true",
+      "in": "query",
+      "name": "click_only",
       "required": true,
       "schema": {
        "type": "boolean"
@@ -9034,7 +9305,7 @@
         }
        }
       },
-      "description": "非浏览器渠道（持久会话仅浏览器渠道支持），或自由浏览模式要求方案已启用持久会话"
+      "description": "当前方案使用非浏览器渠道，或录制参数冲突"
      },
      "404": {
       "content": {
@@ -9085,7 +9356,7 @@
   },
   "/api/profiles/{id}/config-session/stop": {
    "post": {
-    "description": "非 discard 且 apply=true（缺省）：解析 Worker 回传的 `recorded_actions`，经\n方案更新事务（与 PUT 同一 profiles_lock 临界区）一次性写回\n`recorded_actions + persistent_session_enabled=true`——事务化是 A47 对齐项：\n并发保存同一方案不丢字段，录制不被「先 load 后 save」的陈旧快照覆盖。\n\n非 discard 且 apply=false：仅结算会话（关浏览器、取回动作）**不写方案**——\n任务录制流程专用：前端要的是动作数组去生成浏览器任务，不需要「录制任务」\n顺带把方案改成持久会话。响应里 `persistent_session_enabled` 回方案当前值\n（与 discard 的回显口径一致）。\n\ndiscard：仅关闭浏览器取回计数与动作数组，方案保持原样（录制不落盘、开关不动）。\n\n未录制会话（自由浏览模式打开，`owner.record == false`）拒绝 apply=true（缺省）\n且非 discard 的结算（400）：其回包 `recorded_actions` 恒为空数组，照单落盘会以\n空数组**覆盖方案既有录制**——守卫钉死这条数据丢失路径。apply=false 不写方案、\n无覆盖面，放行（取回的同样是空数组）。\n\n响应 `recorded_actions` 数组为 informational：无论 discard 与否、apply 与否，\nWorker 回包携带即返回——结算处先经凭据等值归一（fill/change 值与方案凭据\n恒等时替换为 `{{USERNAME}}`/`{{PASSWORD}}`，见\n[`normalize_recorded_credential_values`]），落盘与回显同一次覆盖。\n\n超时回执时延：命令预算（[`crate::bridge::CONFIG_SESSION_STOP_TIMEOUT`]）\n耗尽后可能附加至多 ~10s 槽位宽限等待（[`crate::bridge::GRACE_WAIT_DURATION`]，\n见该常量处说明）。",
+    "description": "保存登录点击时只更新全局录制。任务录制传\n`apply=false`，关闭浏览器并取得动作数组。放弃或结束自由浏览时保留全局配置。\n调用必须提供会话启动时的方案，以校验归属并归一录制中的凭据。",
     "operationId": "post_api_profiles_id_config_session_stop",
     "parameters": [
      {
@@ -9107,12 +9378,21 @@
       }
      },
      {
-      "description": "结算写盘开关（缺省 true）：非 discard 时录制动作写回方案；false 仅结算会话不写方案，任务录制流程专用",
+      "description": "结算写盘开关（缺省 true）：非 discard 时保存一个登录点击；任务录制用 false 取回完整动作",
       "in": "query",
       "name": "apply",
       "required": false,
       "schema": {
        "type": "boolean"
+      }
+     },
+     {
+      "description": "传入时只结算相符的配置会话",
+      "in": "query",
+      "name": "session_id",
+      "required": false,
+      "schema": {
+       "type": "string"
       }
      }
     ],
@@ -9125,7 +9405,17 @@
         }
        }
       },
-      "description": "会话已结束；响应携带录制动作数组（informational，discard/apply=false 也回显）——apply=true（缺省）且非 discard 时已写回方案，apply=false 仅结算不写方案"
+      "description": "会话已结束，响应携带本次录制动作。保存登录点击时仅返回该点击"
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      },
+      "description": "没有登录点击可保存"
      },
      "404": {
       "content": {
@@ -9145,7 +9435,7 @@
         }
        }
       },
-      "description": "无活跃配置会话，或活跃会话属于其他方案（归属校验拒绝跨方案写盘）"
+      "description": "无活跃配置会话，或活跃会话属于其他方案（归属校验确保使用录制来源方案）"
      },
      "500": {
       "content": {
@@ -9168,7 +9458,7 @@
       "description": "Worker 未安装或环境不可用（Worker 重启后无活跃会话的陈旧归属走 409 自愈）"
      }
     },
-    "summary": "POST /api/profiles/{id}/config-session/stop — 停止配置会话并结算录制",
+    "summary": "停止配置会话并处理录制。",
     "tags": [
      "profiles"
     ]
@@ -9517,7 +9807,7 @@
       "description": "全部定时任务（含 id/task_type/schedule_invalid 展示字段与启动触发的当日次数）"
      }
     },
-    "summary": "GET /api/scheduler/jobs — 列出全部定时任务",
+    "summary": "GET /api/scheduler/jobs — 按控制台显示顺序列出全部定时任务",
     "tags": [
      "scheduler"
     ]
@@ -9870,6 +10160,57 @@
      }
     },
     "summary": "POST /api/scheduler/jobs/{id}/toggle — 切换启用/禁用",
+    "tags": [
+     "scheduler"
+    ]
+   }
+  },
+  "/api/scheduler/order": {
+   "put": {
+    "operationId": "put_api_scheduler_order",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/SchedulerOrderBody"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/DataEnvelope_String"
+        }
+       }
+      },
+      "description": "定时任务排序已保存"
+     },
+     "400": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      },
+      "description": "任务 ID 无效"
+     },
+     "500": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ErrorResponse"
+        }
+       }
+      },
+      "description": "排序文件写入失败"
+     }
+    },
+    "summary": "保存定时任务的显示顺序。",
     "tags": [
      "scheduler"
     ]

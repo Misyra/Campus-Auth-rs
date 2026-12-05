@@ -183,7 +183,8 @@ onBeforeUnmount(() => {
         @mouseenter="!opt.disabled && (activeIndex = i)"
         @focusin="!opt.disabled && (activeIndex = i)"
       >
-        {{ opt.label }}
+        <span class="custom-select-option-label">{{ opt.label }}</span>
+        <IconApp v-if="opt.value === modelValue" name="check" class="custom-select-option-check icon-sm" />
       </div>
     </div>
   </div>

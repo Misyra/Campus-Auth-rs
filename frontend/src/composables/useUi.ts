@@ -4,7 +4,7 @@
  * 协调各 composable 完成初始化、浏览器管理、更新检查、协议向导、退出等。
  */
 
-import { reactive } from "vue";
+import { reactive, ref } from "vue";
 import { router } from "../router";
 import type { InitStatus, LoginHistoryItem } from "../api/types";
 import { systemApi, monitorApi, actionsApi, historyApi } from "../api";
@@ -32,6 +32,10 @@ const state = reactive({
 });
 
 const loginHistory = reactive<LoginHistoryItem[]>([]);
+const loginHistoryLoaded = ref(false);
+const loginHistoryLoading = ref(false);
+const loginHistoryLoadFailed = ref(false);
+const loginHistoryClearing = ref(false);
 const { busy } = useStatus();
 const { fetchLogs } = useLogs();
 const { toastOnly } = useToast();
@@ -45,29 +49,46 @@ const statusPollTimerIds: Array<ReturnType<typeof setInterval>> = [];
 
 // F9：5s 守卫——init 与 Dashboard mount 双触发不再重复请求；force 供显式刷新绕过
 const historyFetchGuard = createFetchGuard(5000);
+let historyFetchEpoch = 0;
 async function fetchLoginHistory(force = false): Promise<void> {
-  if (!historyFetchGuard.shouldFetch(force)) return;
+  if (loginHistoryClearing.value || (!force && loginHistoryLoading.value) || !historyFetchGuard.shouldFetch(force)) return;
+  const mine = ++historyFetchEpoch;
+  loginHistoryLoading.value = true;
   try {
     const data = await historyApi.fetch(30);
-    if (Array.isArray(data)) {
-      loginHistory.splice(0, loginHistory.length, ...data);
-    }
+    if (mine !== historyFetchEpoch) return;
+    if (!Array.isArray(data)) throw new Error("登录历史响应格式错误");
+    loginHistory.splice(0, loginHistory.length, ...data);
+    loginHistoryLoaded.value = true;
+    loginHistoryLoadFailed.value = false;
     historyFetchGuard.markSuccess();
   } catch (error) {
+    if (mine !== historyFetchEpoch) return;
+    loginHistoryLoadFailed.value = true;
     frontendLogger.error("history", "获取登录历史失败", error);
+  } finally {
+    if (mine === historyFetchEpoch) loginHistoryLoading.value = false;
   }
 }
 
 async function clearLoginHistory(): Promise<void> {
-  if (!loginHistory.length) return;
-  const ok = await confirm({ title: "清空登录历史", message: `确定要清空所有 ${loginHistory.length} 条登录记录吗？此操作不可撤销。`, danger: true });
-  if (!ok) return;
+  if (!loginHistory.length || loginHistoryClearing.value) return;
+  const ok = await confirm({ title: "清空登录历史", message: "确定要清空所有登录记录吗？此操作不可撤销。", danger: true });
+  if (!ok || loginHistoryClearing.value) return;
+  loginHistoryClearing.value = true;
+  // 清空以后只接受新的快照，避免已发出的刷新把删除前的记录带回来。
+  historyFetchEpoch++;
+  loginHistoryLoading.value = false;
   try {
     const data = await historyApi.clear();
     loginHistory.splice(0, loginHistory.length);
+    loginHistoryLoaded.value = true;
+    loginHistoryLoadFailed.value = false;
     toastOnly(true, extractMsg(data, "清空完成"));
   } catch (error) {
     toastOnly(false, extractApiError(error, "清空登录历史失败"));
+  } finally {
+    loginHistoryClearing.value = false;
   }
 }
 
@@ -347,21 +368,18 @@ async function init(): Promise<void> {
 
   const wsMgr = useWebSocket();
   // 注册重连全量刷新回调：断线重连后补齐非实时推送的数据（历史遗留 F1）
-  // F1：重连刷新前检查 dirty，设置页有未保存编辑时跳过 fetchConfig，避免覆盖丢弃（对齐 useProfiles 守卫策略）
   wsMgr.onWsReconnect(async () => {
     const pending = [
+      // 先刷新整表再读取即时开关，避免两个响应互相覆盖浏览器设置。
+      config.fetchConfig({ background: true }).then(() => config.fetchPureMode(true)),
       // P15：重连刷新为显式刷新场景，force: true 绕过 5 秒守卫
       // 任务/脚本由任务目录单次拉取同时刷新，无需再调 fetchScripts
       profiles.fetchProfiles(true),
       tasks.fetchTasks(true),
       scheduled.loadScheduledTasks(true),
       // F8 顺带：补齐重连后遗漏的只读数据源
-      config.fetchPureMode(true),
       fetchLoginHistory(true),
     ];
-    if (!config.dirty.value) {
-      pending.unshift(config.fetchConfig());
-    }
     await Promise.allSettled(pending);
     // P2-7c：WS 重连成功 = 后端可达且已鉴权，立即复位状态轮询的连败降级
     //（降级间隔最长 5min，等慢轮询自愈太迟）
@@ -404,6 +422,10 @@ export function useUi() {
   return {
     state,
     loginHistory,
+    loginHistoryLoaded,
+    loginHistoryLoading,
+    loginHistoryLoadFailed,
+    loginHistoryClearing,
     init,
     fetchLoginHistory,
     clearLoginHistory,

@@ -132,17 +132,6 @@
   flex-shrink: 0;
 }
 
-/* 保存操作区使用主按钮配色，失败信息由状态文字表达。 */
-.save-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-md);
-  flex-shrink: 0;
-}
-
-.save-btn svg { width: 16px; height: 16px; }
-
 .settings-panel .card-body p {
   margin: 0;
   font-size: var(--text-base);

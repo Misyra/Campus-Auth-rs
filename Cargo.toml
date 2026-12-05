@@ -195,9 +195,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2 = "0.6"
 dispatch2 = "0.3"
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
-# 系统通知（os 通道）：Windows toast / macOS 通知中心 / Linux freedesktop 由它统一实现
-# 安卓端无桌面通知基础设施，不参与构建（os 通道发送恒失败静默，见 notification/sender.rs）
+[target.'cfg(not(any(target_os = "android", target_os = "macos")))'.dependencies]
+# Windows toast 与 Linux freedesktop 系统通知。macOS 使用随程序嵌入的原生通知助手。
 # 默认特性仅 "z"——Linux 走纯 Rust zbus 客户端（无需 libdbus C 库）；显式关掉
 # default 并点名 "z"，防未来默认特性膨胀（如 images 会拉 rayon 与全套图像解码）
 notify-rust = { version = "4.19", default-features = false, features = ["z"] }
@@ -223,6 +222,8 @@ lto = "thin"
 codegen-units = 1
 
 [build-dependencies]
+# 使用 macOS SDK 编译原生 Wi-Fi 检测与通知助手。
+cc = "1.2"
 # 为 Windows 主程序和助手嵌入可被手动更新识别的版本资源。
 winresource = "0.1.31"
 # 构建期完整解析待嵌入的清单签名公钥（VerifyingKey::from_bytes 校验曲线点

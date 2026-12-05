@@ -9,6 +9,8 @@ pub mod settings;
 
 pub mod detect;
 pub mod interfaces;
+#[cfg(target_os = "macos")]
+mod macos_wifi;
 
 pub use detect::{
     InterfaceInfo, LinuxDetect, MacosDetect, NetworkDetect, NetworkError, UnsupportedDetect,

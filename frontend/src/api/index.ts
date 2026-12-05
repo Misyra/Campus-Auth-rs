@@ -39,6 +39,7 @@ import type {
   RedirectTestResult,
   Profile,
   ProfileDetailResponse,
+  PersistentBrowserSessionStatus,
   ProfileImportResult,
   ProfileListResponse,
   ProfileSharePayload,
@@ -270,13 +271,11 @@ export const environmentApi = {
 /** 配置方案 */
 export const profilesApi = {
   list: () => http.get<ProfileListResponse>("/api/profiles"),
-  get: (id: string) =>
-    http.get<ProfileDetailResponse>(`/api/profiles/${pathSegment(id)}`),
+  get: (id: string, signal?: AbortSignal) =>
+    http.get<ProfileDetailResponse>(`/api/profiles/${pathSegment(id)}`, { signal }),
   // 新建方案：POST /api/profiles/{id}，body 必含 id/name/username/password；
   // 可选设置字段（auth_url/trigger_url/isp/gateway_ip/wifi_ssid/active_task/
-  // active_http_task/login_channel/persistent_session_enabled）与 PUT 同语义
-  //（后端 ProfileCreateBody 接受 persistent_session_enabled 前该字段会被忽略：
-  // 新建时勾选的开关需在保存后的编辑里再确认一次）
+  // active_http_task/login_channel）与 PUT 同语义
   create: (
     id: string,
     payload: {
@@ -295,8 +294,6 @@ export const profilesApi = {
       active_http_task?: string;
       /** 脚本渠道绑定的脚本任务 ID（空 = 未绑定；脚本渠道同样没有内置兜底任务） */
       active_script_task?: string;
-      /** 持久会话开关（浏览器渠道）；录制动作由配置会话落盘，不经创建载荷 */
-      persistent_session_enabled?: boolean;
     },
   ) => http.post<MutationResult>(`/api/profiles/${pathSegment(id)}`, payload),
   save: (id: string, payload: ProfileUpdatePayload) =>
@@ -308,42 +305,42 @@ export const profilesApi = {
     http.post<ProfileImportResult>("/api/profiles/import", payload),
   delete: (id: string) => http.delete<MutationResult>(`/api/profiles/${pathSegment(id)}`),
   setActive: (id: string) => http.post<MutationResult>("/api/profiles/switch", { profile_id: id }),
-  detect: () => http.post<NetworkDetectResult>("/api/profiles/detect"),
+  detect: (requestWifiAccess = false, signal?: AbortSignal) => http.post<NetworkDetectResult>(
+    requestWifiAccess ? "/api/profiles/detect?request_wifi_access=true" : "/api/profiles/detect",
+    undefined, { signal },
+  ),
   toggleAutoSwitch: (enabled: boolean) =>
     http.post<MutationResult & { active_profile?: string }>("/api/profiles/auto-switch", { enabled }),
 };
 
+/** 全局持久浏览器会话设置。 */
+export const browserSessionApi = {
+  get: () => http.get<PersistentBrowserSessionStatus>("/api/browser/persistent-session"),
+  setEnabled: (enabled: boolean) =>
+    http.put<PersistentBrowserSessionStatus>("/api/browser/persistent-session", { enabled }),
+};
+
 /**
- * 浏览器持久会话的「配置会话」（headed 配置浏览器 + 交互录制）。
- *
- * start 打开以方案认证地址为门户地址的配置浏览器并开启录制；`options.record`
- * 传 `false` 时为**自由浏览**模式（`?record=false`）：同样拉起持久浏览器并导航
- * 到门户地址，但不注入录制器——供已启用持久会话的方案单独「打开浏览器」手动
- * 登录（勾选门户记住密码），用完直接关窗即结束；该模式要求方案已启用持久会话
- * （后端 400 拦截），且 stop 只能以 discard 结束。stop 结束会话：默认把录制动作
- * 落盘方案（recorded_actions + persistent_session_enabled=true）；`apply=false`
- * 仅结算取回动作数组、不写方案（「录制新任务」路径，避免误翻方案持久开关）；
- * `discard=true` 仅关闭浏览器：不落盘录制、不写方案（响应仍返回真实
- * recorded_count 与动作数组，是否采纳由调用方决定）。会话全局互斥：已有活跃会话时 start
- * 返回 409（前端显示固定文案「已有配置会话进行中」），无活跃会话时 stop 也返回
- * 409（后端 message 直显）。start 要等浏览器真实拉起并就绪，放宽客户端超时
- * （与重定向检测同量级）。
+ * 启动或结算全局共用的浏览器配置会话。
+ * 方案 ID 用于选取认证门户，并在结算时校验会话归属和归一凭据。
+ * `record=false` 为自由浏览，`apply=false` 只取回动作以生成任务。
  */
 export const configSessionApi = {
-  start: (profileId: string, options?: { record?: boolean }) =>
+  start: (profileId: string, options?: { record?: boolean; clickOnly?: boolean }) =>
     http.post<ConfigSessionStartResult>(
       `/api/profiles/${pathSegment(profileId)}/config-session/start${
-        options?.record === false ? "?record=false" : ""
+        options?.record === false ? "?record=false" : options?.clickOnly ? "?click_only=true" : ""
       }`,
       null,
       { timeout: 60000 },
     ),
   /** query 组装：discard（放弃）与 apply=false（任务录制，仅取动作不写方案）可并存；
-   *  两者缺省 = 落盘采纳（方案页「完成配置」路径） */
-  stop: (profileId: string, options?: { discard?: boolean; apply?: boolean }) => {
+   *  两者缺省时保存一个全局登录点击 */
+  stop: (profileId: string, options?: { discard?: boolean; apply?: boolean; sessionId?: string }) => {
     const qs = new URLSearchParams();
     if (options?.discard) qs.set("discard", "true");
     if (options?.apply === false) qs.set("apply", "false");
+    if (options?.sessionId) qs.set("session_id", options.sessionId);
     const suffix = qs.size ? `?${qs.toString()}` : "";
     return http.post<ConfigSessionStopResult>(
       `/api/profiles/${pathSegment(profileId)}/config-session/stop${suffix}`,
@@ -616,7 +613,7 @@ export const backgroundApi = {
 
 /** 脚本 */
 export const scriptsApi = {
-  get: (id: string) => http.get<Script>(`/api/scripts/${pathSegment(id)}`),
+  get: (id: string, signal?: AbortSignal) => http.get<Script>(`/api/scripts/${pathSegment(id)}`, { signal }),
   binaries: () => http.get<BinaryInfo[]>("/api/scripts/binaries"),
   save: (id: string, payload: { name: string; description: string; content: string; binary_path: string }) =>
     http.put<MutationResult>(`/api/scripts/${pathSegment(id)}`, payload),
@@ -628,7 +625,7 @@ export const scriptsApi = {
 /** 任务（浏览器任务 / 脚本） */
 export const tasksApi = {
   list: () => http.get<TaskItem[]>("/api/tasks"),
-  get: (id: string) => http.get<TaskDetail>(`/api/tasks/${pathSegment(id)}`),
+  get: (id: string, signal?: AbortSignal) => http.get<TaskDetail>(`/api/tasks/${pathSegment(id)}`, { signal }),
   save: (id: string, payload: Record<string, unknown>) => http.put<MutationResult>(`/api/tasks/${pathSegment(id)}`, payload),
   delete: (id: string) => http.delete<MutationResult>(`/api/tasks/${pathSegment(id)}`),
   // 执行结果以业务字段 success 表达（失败同样是 HTTP 200），故不能只按 HTTP 成败判断
@@ -661,6 +658,7 @@ export const httpTasksApi = {
 /** 定时任务 */
 export const scheduledTasksApi = {
   list: () => http.get<ScheduledTask[]>("/api/scheduler/jobs"),
+  order: (order: string[]) => http.put<string>("/api/scheduler/order", { order }),
   create: (payload: ScheduledTaskPayload) => http.post<MutationResult>("/api/scheduler/jobs", payload),
   update: (id: string, payload: ScheduledTaskPayload) =>
     http.put<MutationResult>(`/api/scheduler/jobs/${pathSegment(id)}`, payload),

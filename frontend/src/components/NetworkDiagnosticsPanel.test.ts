@@ -6,7 +6,7 @@
  * 锁定渲染分支与交互红线：
  * - 全 ok 报告：健康结论高亮 + 五项按序渲染；
  * - 含 fail 报告：结论判脏 + 失败项着色 + 细节折叠展开；
- * - 请求失败：错误态就地展示，不残留旧报告；
+ * - 请求失败：错误态就地展示，明确标记上一份报告；
  * - 防连点：诊断进行中按钮禁用、重复触发只发一次请求；
  * - 导出诊断包：成功触发 blob 下载（a.download 命名）、失败三分支
  *   （HTTP 错误回显 message / 请求异常兜底文案 / 超时文案）就地报错、防连点。
@@ -222,16 +222,52 @@ describe("NetworkDiagnosticsPanel", () => {
     // 细节默认折叠，点开出现结构化行，再点收起
     const toggle = failItem.querySelector<HTMLButtonElement>(".diag-detail-toggle");
     expect(toggle, "失败项应有细节开关").not.toBeNull();
+    expect(toggle?.getAttribute("aria-label")).toBe("展开默认网关细节");
     expect(failItem.querySelector(".diag-check-details")).toBeNull();
     toggle!.click();
     await flush();
     const details = failItem.querySelector(".diag-check-details");
+    expect(toggle?.getAttribute("aria-label")).toBe("收起默认网关细节");
     expect(details?.textContent).toContain("网关: 192.168.1.1");
     // 顶层键走「键: 值」，嵌套对象走「键=值」连写
     expect(details?.textContent).toContain("错误=tcp connect timeout");
     toggle!.click();
     await flush();
     expect(failItem.querySelector(".diag-check-details")).toBeNull();
+  });
+
+  it("重新诊断失败时，保留上一次报告和已展开的细节，可再次重试", async () => {
+    let release!: (response: Response) => void;
+    const onResponse = vi.fn<() => Promise<Response>>()
+      .mockResolvedValueOnce(jsonResponse({ data: FAIL_REPORT }))
+      .mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }))
+      .mockResolvedValueOnce(jsonResponse({ data: ALL_OK_REPORT }));
+    stubFetch(onResponse);
+    mount();
+    clickStart();
+    await settle();
+    const time = document.querySelector(".diag-report-meta time")?.getAttribute("datetime");
+    expect(time).toBeTruthy();
+    document.querySelector<HTMLButtonElement>('[aria-label="展开默认网关细节"]')?.click();
+    await flush();
+
+    clickStart();
+    await settle();
+    expect(document.querySelector('[role="status"]')?.textContent).toContain("正在检查当前网络");
+    expect(document.querySelector(".diag-report-meta")?.textContent).toContain("上次诊断结果");
+    expect(document.querySelector('[data-testid="diag-verdict"]')?.textContent).toContain("发现异常");
+    release(jsonResponse({ error: { code: "UNAVAILABLE", message: "系统暂不可用" } }, { status: 503 }));
+    await settle();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("本次诊断失败");
+    expect(document.querySelector(".diag-report-meta time")?.getAttribute("datetime")).toBe(time);
+    expect(document.querySelector(".diag-check-details")?.textContent).toContain("192.168.1.1");
+    expect(document.querySelector('[data-testid="diag-start"]')?.textContent).toContain("重试诊断");
+
+    clickStart();
+    await settle();
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(document.querySelector(".diag-report-meta")?.textContent).not.toContain("上次诊断结果");
+    expect(document.querySelector('[data-testid="diag-verdict"]')?.textContent).toContain("链路正常");
   });
 
   it("请求失败展示错误态且不渲染报告", async () => {

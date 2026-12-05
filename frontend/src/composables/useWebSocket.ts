@@ -192,6 +192,7 @@ async function connectWebSocket(): Promise<void> {
     if (ws) frontendLogger.setWebSocket(ws);
     frontendLogger.info("websocket", "已连接");
     if (wasConnected) {
+      logs.resetRealtimeLogDedup();
       void status.fetchStatus();
       void logs.fetchLogs(true);
       for (const cb of reconnectHandlers) {

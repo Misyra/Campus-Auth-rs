@@ -48,6 +48,8 @@ export interface ScriptDraft {
    * 与HTTP 登录任务同名的字段语义一致：只影响"是否允许改 ID"与展示，不参与落盘载荷。
    */
   _isNew: boolean;
+  /** 等新文件写入成功后才移除的旧脚本 ID。 */
+  _legacyMigrationId?: string;
 }
 
 /** 新建脚本的空草稿（ID 留空：由用户命名后才会落盘） */

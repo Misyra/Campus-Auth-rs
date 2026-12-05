@@ -657,6 +657,7 @@ dependencies = [
  "axum",
  "base64",
  "boa_engine",
+ "cc",
  "chrono",
  "clap",
  "cron",

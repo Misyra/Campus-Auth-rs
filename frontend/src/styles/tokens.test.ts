@@ -66,8 +66,13 @@ for (const url of vueUrls) {
   }
 }
 
-/** ④ 第三方运行时注入的 token：Reka UI 定位变量按碰撞实测写入（form.css 注释有说明） */
-const THIRD_PARTY_TOKENS = new Set(["--reka-tooltip-content-available-width"]);
+/** ④ 第三方运行时注入的 token：Reka UI 浮层按锚点和可用空间写入。 */
+const THIRD_PARTY_TOKENS = new Set([
+  "--reka-tooltip-content-available-width",
+  // SelectContent 的 popper 模式提供触发器宽度和浮层可用高度。
+  "--reka-select-trigger-width",
+  "--reka-select-content-available-height",
+]);
 
 const knownTokens = new Set([...styleTokens, ...runtimeTokens, ...vueLocalTokens, ...THIRD_PARTY_TOKENS]);
 

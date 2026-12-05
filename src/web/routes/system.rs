@@ -3,7 +3,6 @@
 //! M1 细粒度 state：environment/updater/bridge/metrics 经 AppState 直字段
 //! 或 `State<Arc<dyn ...>>` 提取，不再触达 `state.container`。
 
-use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -374,23 +373,60 @@ const LOG_TAIL_BYTES: u64 = 512 * 1024;
 /// 字符开头），统一丢弃第一行；其余行保证完整。
 /// `pub(crate)` 供 `routes::debug::feedback_bundle` 复用（同文件内尾段语义）。
 pub(crate) fn read_log_tail(path: &std::path::Path) -> Option<String> {
+    read_log_range_tail(path, 0, None, LOG_TAIL_BYTES).map(|(content, _)| content)
+}
+
+/// 按文件内边界读取尾部。返回实际读入的字节数，供多个文件共用同一读取预算。
+fn read_log_range_tail(
+    path: &std::path::Path,
+    start: u64,
+    end: Option<u64>,
+    budget: u64,
+) -> Option<(String, u64)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
-    if size <= LOG_TAIL_BYTES {
-        let mut buf = String::new();
-        file.read_to_string(&mut buf).ok()?;
-        return Some(buf);
+    let end = end.unwrap_or(size).min(size);
+    let offset = start.max(end.saturating_sub(budget));
+    let len = end.checked_sub(offset)?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut bytes).ok()?;
+    let content = String::from_utf8_lossy(&bytes);
+    let tail = if offset > start {
+        content.split_once('\n').map_or("", |(_, tail)| tail)
+    } else {
+        &content
+    };
+    Some((tail.to_owned(), bytes.len() as u64))
+}
+
+/// 按实际轮转顺序读取本次运行的最新日志，覆盖午夜前后的文件。
+fn read_session_logs(
+    files: &[crate::logging::SessionLogFile],
+    limit: usize,
+) -> Vec<crate::web::state::LogEntry> {
+    let mut entries = Vec::new();
+    let mut budget = LOG_TAIL_BYTES;
+    for file in files {
+        if entries.len() >= limit || budget == 0 {
+            break;
+        }
+        if let Some((content, bytes)) =
+            read_log_range_tail(&file.path, file.start_offset, file.end_offset, budget)
+        {
+            entries.extend(
+                content
+                    .lines()
+                    .rev()
+                    .filter_map(parse_tracing_json_log)
+                    .take(limit - entries.len()),
+            );
+            budget -= bytes;
+        }
     }
-    file.seek(SeekFrom::Start(size - LOG_TAIL_BYTES)).ok()?;
-    let mut bytes = Vec::with_capacity(LOG_TAIL_BYTES as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    // 丢弃第一行（seek 位置切在行中间时该行不完整）
-    match content.find('\n') {
-        Some(idx) => Some(content[idx + 1..].to_string()),
-        None => Some(String::new()),
-    }
+    entries.reverse();
+    entries
 }
 
 /// 解析 GET /api/logs 的 `limit` 查询参数
@@ -404,7 +440,7 @@ fn parse_limit_param(raw: Option<&str>) -> usize {
         .min(2000)
 }
 
-/// GET /api/logs — 读取最新日志文件内容（实时日志通过 WebSocket 推送）
+/// GET /api/logs — 读取本次运行的最新日志（实时日志通过 WebSocket 推送）
 ///
 /// 日志文件为 tracing JSON 格式（每行一个 JSON 对象），解析后返回前端期望的
 /// `LogEntry[]`（`{timestamp, level, message, source}`）。
@@ -413,52 +449,14 @@ pub async fn fetch_logs(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let limit = parse_limit_param(params.get("limit").map(String::as_str));
-    let logs_dir = state.config.base_path().join("logs");
-    // 日志文件可能达 MB 级，read_dir + 尾部读取 + JSON 解析为阻塞 I/O 与 CPU 密集操作，
+    let logs_dir = crate::utils::paths::logs_dir(&state.config.base_path());
+    // 日志文件尾部读取和 JSON 解析涉及阻塞 I/O 与 CPU 密集操作，
     // 整体放入 spawn_blocking 避免阻塞 tokio worker 线程
-    let entries: Vec<crate::web::state::LogEntry> =
-        tokio::task::spawn_blocking(move || -> Vec<crate::web::state::LogEntry> {
-            // 查找最新的日志文件（按文件名排序，app.log.YYYY-MM-DD 格式）
-            let latest_file = std::fs::read_dir(&logs_dir).ok().and_then(|entries| {
-                let mut files: Vec<_> = entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.file_name()
-                            .to_str()
-                            .map(|n| n.starts_with("app.log"))
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                files.sort_by_key(|a| Reverse(a.file_name()));
-                files.into_iter().next()
-            });
-            match latest_file {
-                Some(entry) => read_log_tail(&entry.path())
-                    .map(|content| {
-                        // 从最新行开始反向解析 → 过滤本次会话 → 取 limit 条 → 再反转为从旧到新。
-                        // 各级别统一保留，展示级别由前端筛选器决定。
-                        // 会话过滤：面板只显示本次启动后的日志，不回显历史运行的旧内容。
-                        let session_start =
-                            crate::logging::session_started_at().unwrap_or_default();
-                        content
-                            .lines()
-                            .rev()
-                            .filter_map(parse_tracing_json_log)
-                            .filter(|e| {
-                                session_start.is_empty() || e.timestamp.as_str() >= session_start
-                            })
-                            .take(limit)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            }
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("日志读取任务失败: {e}")))?;
+    let entries = tokio::task::spawn_blocking(move || {
+        read_session_logs(&crate::logging::session_log_files(&logs_dir), limit)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("日志读取任务失败: {e}")))?;
     Ok(data(serde_json::to_value(entries)?))
 }
 
@@ -530,7 +528,7 @@ fn list_files_where(dir: &std::path::Path, pred: impl Fn(&str) -> bool) -> Vec<s
 
 /// 收集日志导出包的文件清单（纯同步，供 spawn_blocking 调用与单测直测）
 ///
-/// 覆盖 `logs/app.log*`（tracing_appender 按日轮转，日期后缀越晚越新）与
+/// 覆盖 `logs/app.log*`（按本地日期轮转）与
 /// `logs/login_history/*.jsonl`。按文件名降序（新→旧）读取，总量超过
 /// `max_total_bytes` 时跳过并记录说明（先读 metadata 防止把超限大文件整块
 /// 读入内存），单文件读取失败也只记说明，绝不中断导出。
@@ -1710,6 +1708,73 @@ mod tests {
         // 缺少 fields.message 时回退为空字符串而非报错
         let entry = parse_tracing_json_log(r#"{"level":"WARN"}"#).expect("结构不完整也应解析");
         assert_eq!(entry.message, "");
+    }
+
+    #[test]
+    fn session_logs_keep_latest_entries_across_rotation() {
+        use crate::logging::SessionLogFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("app.log.2026-12-03");
+        let current = dir.path().join("app.log.2026-12-04");
+        // 模拟重启前的最后一行与本次进程的第一行时间戳相同。
+        let stale =
+            "{\"timestamp\":\"2026-12-03 23:59:59\",\"fields\":{\"message\":\"上次运行\"}}\n";
+        let first = "{\"timestamp\":\"2026-12-03 23:59:59\",\"fields\":{\"message\":\"午夜前\"}}\n";
+        let second =
+            "{\"timestamp\":\"2026-12-04 00:00:01\",\"fields\":{\"message\":\"午夜后\"}}\n";
+        std::fs::write(&previous, format!("{stale}{first}")).unwrap();
+        std::fs::write(&current, second).unwrap();
+        let files = [
+            SessionLogFile {
+                path: current,
+                start_offset: 0,
+                end_offset: None,
+            },
+            SessionLogFile {
+                path: previous,
+                start_offset: stale.len() as u64,
+                end_offset: Some((stale.len() + first.len()) as u64),
+            },
+        ];
+
+        let entries = read_session_logs(&files, 10);
+        let messages: Vec<_> = entries.iter().map(|entry| entry.message.as_str()).collect();
+        assert_eq!(messages, ["午夜前", "午夜后"]);
+        let newest = read_session_logs(&files, 1);
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].message, "午夜后");
+    }
+
+    #[test]
+    fn session_logs_share_one_byte_limit() {
+        use crate::logging::SessionLogFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("app.log.2026-12-03");
+        let current = dir.path().join("app.log.2026-12-04");
+        std::fs::write(&previous, "{\"fields\":{\"message\":\"旧行\"}}\n").unwrap();
+        let content = format!(
+            "{}\n{{\"fields\":{{\"message\":\"最新行\"}}}}\n",
+            "x".repeat(LOG_TAIL_BYTES as usize)
+        );
+        std::fs::write(&current, content).unwrap();
+        let files = [
+            SessionLogFile {
+                path: current,
+                start_offset: 0,
+                end_offset: None,
+            },
+            SessionLogFile {
+                path: previous,
+                start_offset: 0,
+                end_offset: None,
+            },
+        ];
+
+        let entries = read_session_logs(&files, 2);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "最新行");
     }
 
     /// limit 参数：缺省 / 非数字 / `0` / 超上限的回退与钳制

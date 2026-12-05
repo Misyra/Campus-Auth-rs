@@ -10,7 +10,7 @@ const notification = computed(() => config.config.notification);
 const EVENT_OPTIONS: { type: NotificationEventType; label: string; hint: string }[] = [
   { type: "login_succeeded", label: "登录成功", hint: "每次自动/手动登录成功" },
   { type: "login_failed", label: "登录失败", hint: "推荐开启：登录尝试失败（含原因）" },
-  { type: "network_down", label: "网络断开", hint: "推荐开启：探测由通转断" },
+  { type: "network_down", label: "网络断开", hint: "探测由通转断" },
   { type: "network_up", label: "网络恢复", hint: "探测由断转通" },
   { type: "task_finished", label: "任务完成", hint: "自定义任务执行成功" },
   { type: "task_failed", label: "任务失败", hint: "自定义任务执行失败" },
@@ -54,5 +54,8 @@ function toggleEvent(type: NotificationEventType, checked: boolean): void {
         <span>{{ event.label }}</span>
       </label>
     </div>
+    <p v-if="hasEvent('network_down')" class="hint notif-event-note">
+      本机系统通知可在断网时提醒。远程通道需能连接接收端，发送失败时按设置重试。
+    </p>
   </div>
 </template>

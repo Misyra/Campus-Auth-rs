@@ -2,10 +2,9 @@
  * 「录制新任务」流程状态（单例）：选方案 → 配置会话录制（record=true）→ 完成录制
  * 取回动作 → 转换预览 → 保存为浏览器任务。
  *
- * 会话编排与方案页 PersistentSessionSection 同构（同一套 start/stop 端点与全局唯一
+ * 会话编排与浏览器设置的 PersistentSessionSection 同构（同一套 start/stop 端点与全局唯一
  * 会话约束，409 口径一致），但结束语义刻意不同：
- * - 「完成录制」走 stop + `apply=false`：仅结算会话并取回动作数组，**不写方案**——
- *   任务录制对所选方案零副作用（`recorded_actions` 不落盘、持久开关不被动翻转）；
+ * - 「完成录制」走 stop + `apply=false`：仅结算会话并取回动作数组，保留全局持久会话的开关和录制；
  *   方案页「完成配置」才走缺省落盘采纳。
  * - 「放弃」走 discard=true（仅关浏览器，不落盘、不改方案）。
  *
@@ -30,21 +29,18 @@ import { frontendLogger } from "@/utils/logger";
 import { convertRecordedActions, type RecordedTaskStep } from "./recordedTaskConverter";
 
 /** 流程阶段：select 选方案；starting 拉起浏览器中；recording 录制进行中；
- *  finishing 正在结束会话；preview 预览并命名；saving 保存落盘中 */
+ *  finishing 正在结束会话；discarding 正在放弃；preview 预览并命名；saving 保存落盘中 */
 export type TaskRecordingPhase =
   | "select"
   | "starting"
   | "recording"
   | "finishing"
+  | "discarding"
   | "preview"
   | "saving";
 
-/** 会话占用中（start 已发出到 stop 收尾之间）：关闭弹窗前需要确认放弃 */
-const SESSION_ACTIVE_PHASES: ReadonlySet<TaskRecordingPhase> = new Set([
-  "starting",
-  "recording",
-  "finishing",
-]);
+/** 请求在途时保留弹窗与录制上下文。 */
+const CLOSE_BLOCKED_PHASES: ReadonlySet<TaskRecordingPhase> = new Set(["finishing", "discarding", "saving"]);
 
 const open = ref(false);
 const phase = ref<TaskRecordingPhase>("select");
@@ -92,7 +88,8 @@ function openDialog(): void {
  * starting 阶段的确认文案按「取消打开」语义表述——浏览器还没就绪，谈不上"放弃录制"。
  */
 async function requestClose(): Promise<void> {
-  if (SESSION_ACTIVE_PHASES.has(phase.value)) {
+  if (CLOSE_BLOCKED_PHASES.has(phase.value)) return;
+  if (phase.value === "starting" || phase.value === "recording") {
     const starting = phase.value === "starting";
     const ok = await confirm({
       title: starting ? "取消打开录制浏览器" : "放弃录制",
@@ -102,8 +99,7 @@ async function requestClose(): Promise<void> {
       confirmText: starting ? "取消并关闭" : "放弃并关闭",
       danger: true,
     });
-    if (!ok) return;
-    await abandonRecording();
+    if (!ok || CLOSE_BLOCKED_PHASES.has(phase.value) || !await abandonRecording()) return;
   }
   open.value = false;
 }
@@ -164,40 +160,36 @@ async function discardCancelledSession(profile: string): Promise<void> {
   }
 }
 
-/** 放弃：discard 结束只关浏览器，后端不落盘录制、不改方案；409（浏览器已没了）目的已达成，静默收场 */
-async function abandonRecording(): Promise<void> {
-  if (!SESSION_ACTIVE_PHASES.has(phase.value)) return;
+/** 放弃成功后才离开录制态。失败时保留当前会话的重试入口。 */
+async function abandonRecording(): Promise<boolean> {
   if (phase.value === "starting") {
     // 会话尚未登记：立即 stop 必 409，改为记取消轮次，由 startRecording 的
     // await 返回后补发收尾；弹窗可即时关闭（等浏览器冷启动是纯空等）
     cancelledStartRuns.add(startRunId);
     phase.value = "select";
-    return;
+    return true;
   }
-  phase.value = "finishing";
+  if (phase.value !== "recording") return true;
+  phase.value = "discarding";
+  errorMsg.value = "";
   try {
     await configSessionApi.stop(profileId.value, { discard: true });
-    errorMsg.value = "";
   } catch (error) {
-    if (error instanceof ApiError && error.status === 409) {
-      // 409（浏览器已没了）目的已达成，静默收场（沿用清空就地错误的旧口径）
-      errorMsg.value = "";
-    } else {
-      // 其余失败改走全局 toast（P3-28）：requestClose 随后关闭弹窗，就地 errorMsg
-      // 无人可见——浏览器可能仍开着，用户需要跨弹窗可见的提示才知道「放弃没成功」
-      toastOnly(false, extractApiError(error, "放弃录制失败，浏览器可能仍未关闭，请稍后重试或手动关闭"));
+    if (!(error instanceof ApiError && error.status === 409)) {
+      errorMsg.value = extractApiError(error, "放弃录制失败，请重试");
+      phase.value = "recording";
+      return false;
     }
-  } finally {
-    phase.value = "select";
   }
+  phase.value = "select";
+  return true;
 }
 
 /**
- * 完成录制：stop + `apply=false`（仅结算取回动作，不写方案——任务录制对所选方案
- * 零副作用），动作序列转成任务步骤进预览。
+ * 完成录制：stop + `apply=false`（仅结算取回动作，保留全局持久会话设置），动作序列转成任务步骤进预览。
  *
  * 空录制（未录到任何动作）：不生成任务，提示后退回选择阶段——重新录制会覆盖上次
- * 结果，幂等；apply=false 下方案未被触碰，无残留。
+ * 结果，幂等；全局持久会话设置原样保留。
  */
 async function finishRecording(): Promise<void> {
   if (phase.value !== "recording") return;
@@ -211,7 +203,7 @@ async function finishRecording(): Promise<void> {
     recordedCount.value = result.recorded_count;
     const conversion = convertRecordedActions(result.recorded_actions ?? []);
     if (!conversion.ok) {
-      // 空录制：apply=false 不写方案，本次会话无任何残留，直接重试即可
+      // 空录制：apply=false 保留全局持久会话设置，直接重试即可
       phase.value = "select";
       errorMsg.value = "未录制到任何动作，已放弃本次录制。请重新打开浏览器完成操作后再结束录制";
       return;

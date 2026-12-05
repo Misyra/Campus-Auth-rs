@@ -123,6 +123,7 @@
 .detect-banner-info {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .detect-banner-info strong {
@@ -137,14 +138,22 @@
   margin-top: 2px;
 }
 
-/* 使用说明横条 */
+/* 多网络说明按需展开，让方案列表优先展示。 */
 .profiles-guide {
   padding: var(--space-md) 20px;
-  margin-bottom: var(--space-md);
+  margin-top: var(--space-md);
   backdrop-filter: var(--blur-sm);
 }
 
+.profiles-guide > summary {
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: 600;
+  cursor: pointer;
+}
+
 .profiles-guide-intro {
+  margin-top: var(--space-md);
   margin-bottom: var(--space-md);
   padding-bottom: var(--space-md);
   border-bottom: 1px solid var(--border);
@@ -362,6 +371,8 @@
   align-items: center;
   gap: var(--space-sm);
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   font-size: var(--text-sm);
   color: var(--text-secondary);
   animation: fadeIn var(--dur-slow) var(--ease-out);
@@ -370,6 +381,10 @@
 .editor-detect-tag {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   gap: var(--space-xs);
   padding: var(--space-xs) var(--space-sm);
   border-radius: var(--radius-sm);
@@ -395,7 +410,7 @@
   padding: 0;
   font-size: var(--text-xs);
   font-weight: 600;
-  line-height: 1;
+  line-height: 1.4;
 }
 
 /* ==================== 编辑方案页面 ==================== */

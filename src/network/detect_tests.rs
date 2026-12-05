@@ -753,6 +753,22 @@ fn test_parse_netsh_ssid_applies_hex_decode() {
     );
 }
 
+#[test]
+fn test_parse_macos_wifi_ssid_uses_only_available_name() {
+    assert_eq!(
+        parse_macos_wifi_ssid("提示\n Current Wi-Fi Network: 校园 Wi-Fi"),
+        Some("校园 Wi-Fi".into())
+    );
+    assert_eq!(
+        parse_macos_wifi_ssid("Current Wi-Fi Network: <redacted>"),
+        None
+    );
+    assert_eq!(
+        parse_macos_wifi_ssid("You are not associated with an AirPort network."),
+        None
+    );
+}
+
 // ============ CachingDetector 缓存测试（A21：失败结果也缓存短 TTL） ============
 
 /// 统计调用次数并可编程返回结果的 mock 检测器
@@ -760,6 +776,7 @@ fn test_parse_netsh_ssid_applies_hex_decode() {
 struct CountingDetect {
     calls: std::sync::atomic::AtomicUsize,
     fail: bool,
+    fail_gateway_only: bool,
 }
 
 #[async_trait::async_trait]
@@ -775,7 +792,7 @@ impl NetworkDetect for CountingDetect {
 
     async fn default_gateways(&self) -> Result<Vec<Ipv4Addr>, NetworkError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.fail {
+        if self.fail || self.fail_gateway_only {
             Err(NetworkError::UnsupportedPlatform)
         } else {
             Ok(vec![])
@@ -790,6 +807,17 @@ impl NetworkDetect for CountingDetect {
             Ok(Some("campus".to_string()))
         }
     }
+}
+
+#[tokio::test]
+async fn profile_network_keeps_ssid_when_gateway_probe_fails() {
+    let detector = CountingDetect {
+        fail_gateway_only: true,
+        ..Default::default()
+    };
+    let (gateways, wifi) = detect_profile_network(&detector, false).await.unwrap();
+    assert!(gateways.is_empty());
+    assert_eq!(wifi.ssid.as_deref(), Some("campus"));
 }
 
 #[tokio::test]

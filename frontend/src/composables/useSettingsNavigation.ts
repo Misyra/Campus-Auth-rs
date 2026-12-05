@@ -1,12 +1,12 @@
-/** 设置页的分区定位请求总线：命令面板等外部入口请求滚动到某分区。 */
+/** 设置页的分区定位请求总线：命令面板等外部入口请求切换到某分区。 */
 import { readonly, shallowRef } from "vue";
 
-const scrollRequest = shallowRef<{ id: string } | null>(null);
+const sectionRequest = shallowRef<{ id: string } | null>(null);
 
-/** 每次创建新请求，同一分区在手动滚走后仍可再次点击定位。 */
+/** 每次创建新请求，重复选择同一分区也可重置筛选和滚动位置。 */
 export function useSettingsNavigation() {
   return {
-    scrollRequest: readonly(scrollRequest),
-    requestScroll: (id: string) => { scrollRequest.value = { id }; },
+    sectionRequest: readonly(sectionRequest),
+    requestSection: (id: string) => { sectionRequest.value = { id }; },
   };
 }

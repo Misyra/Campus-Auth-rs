@@ -14,6 +14,7 @@ import ProxyNote from "./panels/ProxyNote.vue";
 import BrowserSelectRows from "./panels/BrowserSelectRows.vue";
 import BrowserStealthRows from "./panels/BrowserStealthRows.vue";
 import BrowserSessionRows from "./panels/BrowserSessionRows.vue";
+import PersistentSessionSection from "./panels/PersistentSessionSection.vue";
 import BrowserAdvancedRows from "./panels/BrowserAdvancedRows.vue";
 import EnvRuntimePanel from "./panels/EnvRuntimePanel.vue";
 import TaskOverviewRows from "./panels/TaskOverviewRows.vue";
@@ -41,6 +42,7 @@ export const SETTINGS_PANEL_SLOTS: Record<string, Component> = {
   "browser-select": BrowserSelectRows,
   "browser-stealth": BrowserStealthRows,
   "browser-session": BrowserSessionRows,
+  "browser-persistent-session": PersistentSessionSection,
   "browser-advanced": BrowserAdvancedRows,
   // 任务与环境（env-runtime 为 chromeless 整面板）
   "env-runtime": EnvRuntimePanel,

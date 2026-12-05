@@ -218,3 +218,33 @@ describe("fetchAutostart 与失败通知", () => {
     expect(status.network_state).toBe("online");
   });
 });
+
+describe("后端重启前后的快照", () => {
+  it("实时连接不可用时，轮询仍能切换到新实例并清除上一轮检测", async () => {
+    fetchStatusMock.mockResolvedValueOnce(backendRaw({ runtime_id: "run-a", snapshot_version: 900 }));
+    await fetchStatus();
+    fetchStatusMock.mockResolvedValueOnce(backendRaw({
+      runtime_id: "run-b", snapshot_version: 1, uptime_seconds: 0, engine_state: "stopped",
+      network_status: "unknown", probe_total: 0, last_check_time: null, last_probe_evidence: null,
+    }));
+    await fetchStatus();
+    expect(status.monitoring).toBe(false);
+    expect(status.network_check_count).toBe(0);
+    expect(status.last_check_time).toBeNull();
+  });
+
+  it("新实例推送接管后丢弃迟到的旧请求和同实例旧推送", async () => {
+    let respond!: (value: Record<string, unknown>) => void;
+    fetchStatusMock.mockImplementationOnce(() => new Promise((resolve) => { respond = resolve; }));
+    const beforeRestart = fetchStatus();
+
+    updateStatus(backendRaw({ runtime_id: "run-c", snapshot_version: 2, probe_total: 2 }));
+    respond(backendRaw({ runtime_id: "run-b", snapshot_version: 1000, probe_total: 900 }));
+    await beforeRestart;
+    expect(status.network_check_count).toBe(2);
+    updateStatus(backendRaw({ runtime_id: "run-b", snapshot_version: 1001, probe_total: 901 }));
+    expect(status.network_check_count).toBe(2);
+    updateStatus(backendRaw({ runtime_id: "run-c", snapshot_version: 1, probe_total: 1 }));
+    expect(status.network_check_count).toBe(2);
+  });
+});

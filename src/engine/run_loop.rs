@@ -1273,14 +1273,11 @@ fn check_profile_switch(inner: &mut EngineInner, deps: &EngineDeps) {
         // 切换检测都被防重入吞掉、auto_switch 静默失效（症状是"永不切换"
         // 而非崩溃，极难排障）。Drop 在 unwind 中仍执行，故由守卫补发失败消息
         let mut guard = ProfileProbeReturnGuard::new(tx);
-        // 与原内联实现同语义：网关探测失败即放弃本轮，不再探测 SSID
-        let msg = match detector.default_gateways().await {
-            Ok(gateways) => match detector.current_ssid().await {
-                Ok(ssid) => ProfileProbeMessage::Completed(gateways, ssid),
-                Err(e) => ProfileProbeMessage::Failed(e.to_string()),
-            },
-            Err(e) => ProfileProbeMessage::Failed(e.to_string()),
-        };
+        let msg =
+            match crate::network::detect::detect_profile_network(detector.as_ref(), false).await {
+                Ok((gateways, wifi)) => ProfileProbeMessage::Completed(gateways, wifi.ssid),
+                Err(error) => ProfileProbeMessage::Failed(error.to_string()),
+            };
         // 主循环退出后接收端已 drop：send 失败即丢弃（shutdown 弃在途探测）
         let _ = guard.tx.send(msg).await;
         guard.sent = true;

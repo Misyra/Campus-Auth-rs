@@ -126,6 +126,8 @@ pub mod schemas {
         // ---- profiles 域：配置会话（T3-3c）----
         crate::web::routes::profiles::start_config_session,
         crate::web::routes::profiles::stop_config_session,
+        crate::web::routes::profiles::get_persistent_browser_session,
+        crate::web::routes::profiles::set_persistent_browser_session,
         // ---- login 域（T5-1a）----
         crate::web::routes::login::trigger_login,
         crate::web::routes::login::cancel_login,
@@ -146,6 +148,7 @@ pub mod schemas {
         // ---- scheduler 域（T5-1b）----
         crate::web::routes::scheduler::list_jobs,
         crate::web::routes::scheduler::create_job,
+        crate::web::routes::scheduler::save_display_order,
         crate::web::routes::scheduler::update_job,
         crate::web::routes::scheduler::delete_job,
         crate::web::routes::scheduler::toggle_job,
@@ -265,6 +268,7 @@ pub mod schemas {
         crate::web::routes::profiles::ProfileShareData,
         crate::web::routes::profiles::ProfileImportData,
         crate::web::routes::profiles::ProfileDetectData,
+        crate::network::detect::WifiLocationAccess,
         crate::web::routes::profiles::AutoSwitchData,
         crate::web::routes::profiles::ProfileCreateBody,
         crate::web::routes::profiles::ProfileUpdateBody,
@@ -275,6 +279,11 @@ pub mod schemas {
         schemas::DataEnvelope<crate::web::routes::profiles::ConfigSessionStopData>,
         crate::web::routes::profiles::ConfigSessionStartData,
         crate::web::routes::profiles::ConfigSessionStopData,
+        schemas::DataEnvelope<crate::web::routes::profiles::PersistentBrowserSessionData>,
+        crate::web::routes::profiles::PersistentBrowserSessionData,
+        crate::web::routes::profiles::PersistentBrowserActiveSessionData,
+        crate::web::routes::profiles::PersistentBrowserSessionMode,
+        crate::web::routes::profiles::PersistentBrowserSessionBody,
         crate::web::routes::profiles::ConfigSessionStartQuery,
         crate::web::routes::profiles::ConfigSessionStopQuery,
         // ---- login 域（T5-1a）----
@@ -304,6 +313,7 @@ pub mod schemas {
         schemas::DataEnvelope<crate::web::routes::scheduler::SchedulerToggleData>,
         schemas::DataEnvelope<Vec<crate::web::routes::scheduler::SchedulerHistoryData>>,
         crate::web::routes::scheduler::SchedulerJobData,
+        crate::web::routes::scheduler::SchedulerOrderBody,
         crate::web::routes::scheduler::SchedulerDailySuccessData,
         crate::web::routes::scheduler::SchedulerToggleData,
         crate::web::routes::scheduler::SchedulerHistoryData,

@@ -15,7 +15,7 @@ const config = useConfig();
     >
       <template #label>启用暂停时段</template>
       <label class="toggle setting-row-switch">
-        <input type="checkbox" v-model="config.config.pause.enabled" />
+        <input id="settings-pause-enabled" type="checkbox" v-model="config.config.pause.enabled" />
         <span class="toggle-slider"></span>
         <span class="sr-only">启用暂停时段</span>
       </label>

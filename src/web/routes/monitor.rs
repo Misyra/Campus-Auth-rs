@@ -46,6 +46,8 @@ pub struct RedirectTestRequest {
 /// GET /api/monitor/status 响应载荷（`StatusSnapshot` 线格式镜像）
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MonitorStatusData {
+    /// 状态管理器本次运行的标识，快照版本号只在此标识内可比较。
+    pub runtime_id: String,
     /// 快照单调版本号（每次 merge +1，前端据此判断状态新旧）
     pub snapshot_version: u64,
     /// 引擎运行状态：running / stopped / dead

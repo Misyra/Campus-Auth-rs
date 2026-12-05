@@ -18,6 +18,7 @@ pub fn test_runtime_config() -> RuntimeConfig {
     RuntimeConfig {
         network: Default::default(),
         browser: BrowserSettings::default(),
+        persistent_browser_session: Default::default(),
         monitor: MonitorSettings::default(),
         pause: PauseSettings::default(),
         logging: LoggingSettings::default(),

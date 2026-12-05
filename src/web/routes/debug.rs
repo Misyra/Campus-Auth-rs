@@ -399,21 +399,9 @@ pub async fn feedback_bundle(
     // 1) 日志尾段（spawn_blocking 避免阻塞）
     let base = config.base_path();
     let log_tail: Option<String> = tokio::task::spawn_blocking(move || {
-        let logs_dir = base.join("logs");
-        let latest = std::fs::read_dir(&logs_dir).ok().and_then(|entries| {
-            let mut files: Vec<_> = entries
-                .filter_map(|e| e.ok())
-                .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|n| n.starts_with("app.log"))
-                        .unwrap_or(false)
-                })
-                .collect();
-            files.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
-            files.into_iter().next()
-        });
-        latest.and_then(|e| super::system::read_log_tail(&e.path()))
+        let logs_dir = crate::utils::paths::logs_dir(&base);
+        crate::logging::latest_log_file(&logs_dir)
+            .and_then(|path| super::system::read_log_tail(&path))
     })
     .await
     .ok()

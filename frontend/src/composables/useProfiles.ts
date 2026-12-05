@@ -41,20 +41,26 @@ export type EditingProfile = Profile & {
 const profiles = ref<Record<string, ProfileSummary>>({});
 /** 方案列表拉取是否在途：供列表页区分「正在加载」与「确实为空」两种空态（配合 fetchGuard 首拉语义） */
 const profilesLoading = ref(false);
+const profilesLoaded = ref(false);
+const profilesLoadFailed = ref(false);
 const activeProfileId = ref("default");
 // 与后端 SettingsData::default 一致（2026-09-16 起默认关闭自动切换）；
 // 加载后即以服务端下发为准，此处只是首帧占位
 const autoSwitch = ref(false);
 const editingProfile = ref<EditingProfile | null>(null);
+const profileOpening = ref(false);
+const profileSaving = ref(false);
+let profileOpenEpoch = 0;
 // dirty 机制：基准快照由 useDirtySnapshot 统一维护，用于检测未保存改动（历史遗留 F4/F5）
 const {
   isDirty: isProfileDirty,
   confirmDiscardIfDirty,
-  refreshSnapshot: refreshProfileSnapshot,
+  setDraft: setProfileDraft,
   resetSnapshot: resetProfileSnapshot,
 } = useDirtySnapshot(editingProfile, { entityName: "配置方案" });
-const detectResult = ref<NetworkDetectResult | null>(null);
-const editorDetectResult = ref<NetworkDetectResult | null>(null);
+const detectResult = ref<NetworkDetectResult | "failed" | null>(null);
+const editorDetectResult = ref<NetworkDetectResult | "failed" | null>(null);
+let editorDetection: AbortController | null = null;
 /**
  * 编辑中的方案是否已保存密码。
  *
@@ -77,68 +83,93 @@ const fetchProfilesFail = createFirstFailNotifier();
 // 不再重复请求）。失败不记录时间戳以便重试；force: true 供变更后刷新 /
 // 重连回调等显式刷新场景绕过守卫。
 const fetchGuard = createFetchGuard(5000);
+// 重连与手动重试可能重叠，只有最新的结果能改写列表和加载状态。
+let fetchEpoch = 0;
 
 async function fetchProfiles(force = false): Promise<void> {
   if (!fetchGuard.shouldFetch(force)) return;
+  const mine = ++fetchEpoch;
   profilesLoading.value = true;
   try {
     const data = await profilesApi.list();
+    if (mine !== fetchEpoch) return;
+    if (!data?.profiles || typeof data.profiles !== "object" || Array.isArray(data.profiles)) {
+      throw new Error("配置方案列表响应格式错误");
+    }
     Object.keys(profiles.value).forEach((k) => delete profiles.value[k]);
-    Object.assign(profiles.value, data.profiles || {});
+    Object.assign(profiles.value, data.profiles);
     activeProfileId.value = data.active_profile || "default";
     autoSwitch.value = data.auto_switch !== false;
+    profilesLoaded.value = true;
+    profilesLoadFailed.value = false;
     fetchGuard.markSuccess();
     fetchProfilesFail.trackRecovery();
   } catch (error) {
+    if (mine !== fetchEpoch) return;
+    profilesLoadFailed.value = true;
     frontendLogger.error("profiles", "获取方案列表失败", error);
     // F3：首次失败 toast 通知，后续失败保持静默（log-only）
     if (fetchProfilesFail.trackFailure()) {
       toastOnly(false, "加载配置方案失败");
     }
   } finally {
-    profilesLoading.value = false;
+    if (mine === fetchEpoch) profilesLoading.value = false;
   }
 }
 
-async function showProfileEditor(profileId?: string): Promise<void> {
-  // 打开新编辑器前先检查当前是否有未保存改动，避免静默丢弃（历史遗留 F5）
-  if (!(await confirmDiscardIfDirty())) return;
-  editorDetectResult.value = null;
-  if (profileId && profiles.value[profileId]) {
-    try {
-      const data = await profilesApi.get(profileId);
-      editingProfile.value = {
-        ...data.settings,
-        id: profileId,
-        _isNew: false,
-        _clearPassword: false,
-      } as EditingProfile;
-      editorHasPassword.value = data.has_password === true;
-    } catch {
-      frontendLogger.error("profiles", "加载方案失败: " + profileId);
-      toastOnly(false, "加载方案失败");
-      return;
+/** 打开选定方案，过期的详情请求不覆盖当前草稿。 */
+async function showProfileEditor(profileId?: string, signal?: AbortSignal): Promise<boolean> {
+  if (profileSaving.value || signal?.aborted) return false;
+  const mine = ++profileOpenEpoch;
+  profileOpening.value = true;
+  try {
+    if (!(await confirmDiscardIfDirty()) || mine !== profileOpenEpoch || signal?.aborted) return false;
+    if (profileId && !profiles.value[profileId]) {
+      toastOnly(false, "列表中没有该方案，请刷新后再试");
+      return false;
     }
-  } else {
-    editingProfile.value = {
-      ...DEFAULT_PROFILE_SETTINGS,
-      login_channel: IS_OPENWRT ? "http" : DEFAULT_PROFILE_SETTINGS.login_channel,
-      id: "",
-      _isNew: true,
+    const data = profileId ? await profilesApi.get(profileId, signal) : null;
+    if (mine !== profileOpenEpoch || signal?.aborted) return false;
+
+    cancelEditorDetection();
+    editorDetectResult.value = null;
+    setProfileDraft({
+      ...(data?.settings ?? {
+        ...structuredClone(DEFAULT_PROFILE_SETTINGS),
+        login_channel: IS_OPENWRT ? "http" : DEFAULT_PROFILE_SETTINGS.login_channel,
+      }),
+      id: profileId ?? "",
+      _isNew: !profileId,
       _clearPassword: false,
-    } as EditingProfile;
-    editorHasPassword.value = false;
+    });
+    editorHasPassword.value = data?.has_password === true;
+    return true;
+  } catch (error) {
+    if (mine !== profileOpenEpoch || signal?.aborted) return false;
+    frontendLogger.error("profiles", "加载方案失败", error);
+    toastOnly(false, extractApiError(error, "加载方案失败"));
+    return false;
+  } finally {
+    if (mine === profileOpenEpoch) profileOpening.value = false;
   }
-  // 记录初始快照作为 dirty 基准
-  refreshProfileSnapshot();
 }
 
-/** 关闭编辑器（带 dirty 确认）。 */
-async function closeProfileEditor(): Promise<void> {
-  if (!(await confirmDiscardIfDirty())) return;
+function clearEditor(): void {
+  cancelEditorDetection();
+  editorDetectResult.value = null;
   editingProfile.value = null;
   editorHasPassword.value = false;
   resetProfileSnapshot();
+}
+
+/** 关闭编辑器并阻止仍在途的详情读取回填。 */
+async function closeProfileEditor(): Promise<boolean> {
+  if (profileSaving.value) return false;
+  const mine = ++profileOpenEpoch;
+  profileOpening.value = false;
+  if (!(await confirmDiscardIfDirty()) || mine !== profileOpenEpoch || profileSaving.value) return false;
+  clearEditor();
+  return true;
 }
 
 /**
@@ -147,21 +178,16 @@ async function closeProfileEditor(): Promise<void> {
  * 供「方案」页进入时自动展示在用方案（改账号是这一页最高频的用途，
  * 先看列表再找卡片点「编辑」平白多两步）。
  *
- * 与 `showProfileEditor(id)` 的关键区别：**活跃方案不在已加载列表里时返回 false，
- * 绝不退化成新建草稿**。后者对缺失 id 的既有语义是「打开空白新建表单」
- * （`showProfileEditor` 的 else 分支），用作自动打开时，一旦方案列表尚未拉取成功
- * （`activeProfileId` 初始值恒为 `"default"` 而 `profiles` 为空），用户进入页面
- * 会看到一个空白表单，误以为配置丢了——比留在列表页更糟。故此处显式前置校验。
+ * 方案列表尚未就绪时留在列表，已有草稿在重新进入时继续使用。
  */
-async function openActiveProfileForEdit(): Promise<boolean> {
+async function openActiveProfileForEdit(signal?: AbortSignal): Promise<boolean> {
   // 已有草稿（上次离开本页时编辑器未关闭，或正在编辑另一个方案）→ 直接复用。
   // 不能重载：重载会走 confirmDiscardIfDirty 弹「放弃未保存的修改」，
   // 等于用户每次回到本页都被问一次是否丢弃。
   if (editingProfile.value) return true;
   const id = activeProfileId.value;
   if (!id || !profiles.value[id]) return false;
-  await showProfileEditor(id);
-  return editingProfile.value !== null;
+  return showProfileEditor(id, signal);
 }
 
 /**
@@ -183,11 +209,8 @@ function cancelClearPassword(): void {
   if (profile) profile._clearPassword = false;
 }
 
-/** 保存请求 in-flight 标记：防连点并发两次 PUT（新建方案第二次会撞"已存在"） */
-const profileSaving = ref(false);
-
 async function saveProfile(): Promise<boolean> {
-  if (profileSaving.value) return false;
+  if (profileSaving.value || profileOpening.value) return false;
   if (!editingProfile.value) return false;
   const profile = editingProfile.value;
   const profileId = profile.id.trim();
@@ -206,12 +229,7 @@ async function saveProfile(): Promise<boolean> {
     toastOnly(false, "方案 ID 只能包含字母、数字、下划线和连字符");
     return false;
   }
-  // recorded_actions 不随保存通道回传：它是配置会话（config-session/stop）写入的
-  // 后端权威数据，编辑器打开期间拿到的是打开时刻的旧副本；若随 PUT 上去而后端
-  // 恰好接受该字段，会把配置会话刚落盘的新录制覆盖回旧值（当前后端未声明该字段
-  // 时 serde 亦会忽略——剥离是双侧保险）。开关 persistent_session_enabled 保留：
-  // 那是用户在本分区可改的字段，走既有保存通道（PUT 仅覆盖出现的字段）。
-  const { id: _id, _isNew, _clearPassword, recorded_actions: _recordedActions, ...settings } = profile;
+  const { id: _id, _isNew, _clearPassword, ...settings } = profile;
   // 自定义运营商：选中"自定义"但未输入关键字时拒绝保存（修复 P1-17）
   if (settings.isp === "自定义") {
     toastOnly(false, "请填写自定义运营商关键字");
@@ -229,6 +247,7 @@ async function saveProfile(): Promise<boolean> {
     return false;
   }
   profileSaving.value = true;
+  cancelEditorDetection();
   try {
     let data;
     if (_isNew) {
@@ -248,8 +267,6 @@ async function saveProfile(): Promise<boolean> {
         login_channel: settings.login_channel ?? "browser",
         active_http_task: settings.active_http_task ?? "",
         active_script_task: settings.active_script_task ?? "",
-        // 持久会话开关与 PUT 同语义（新建时勾选也要能一次落齐；后端接受前会被忽略）
-        persistent_session_enabled: settings.persistent_session_enabled === true,
         ...(settings.network ? { network: settings.network } : {}),
       });
     } else {
@@ -261,10 +278,8 @@ async function saveProfile(): Promise<boolean> {
     }
     frontendLogger.info("profiles", "方案保存成功: " + profileId);
     toastOnly(true, data?.message || "方案保存成功");
-    editingProfile.value = null;
-    editorHasPassword.value = false;
-    resetProfileSnapshot();
     await fetchProfiles(true);
+    clearEditor();
     return true;
   } catch (error) {
     const msg = extractApiError(error, "保存失败");
@@ -312,38 +327,46 @@ async function setActiveProfile(profileId: string): Promise<void> {
   }
 }
 
-async function detectNetworkForEditor(): Promise<void> {
-  await _detectNetwork(true, "editorDetect", editorDetectResult, "编辑器网络检测失败", {
-    gateway_ip: null,
-    ssid: null,
-  });
+function cancelEditorDetection(): void {
+  editorDetection?.abort();
+  editorDetection = null;
+  busy.editorDetect = false;
 }
 
-async function detectNetwork(): Promise<void> {
-  await _detectNetwork(false, "detect", detectResult, "网络检测失败", {
-    gateway_ip: null,
-    ssid: null,
-    matched_profile_id: null,
-  });
+async function detectNetworkForEditor(requestWifiAccess = false): Promise<void> {
+  if (!editingProfile.value || profileSaving.value || profileOpening.value || editorDetection) return;
+  const request = new AbortController();
+  editorDetection = request;
+  try {
+    await _detectNetwork("editorDetect", editorDetectResult, "编辑器网络检测失败", requestWifiAccess, request.signal);
+  } finally {
+    if (editorDetection === request) editorDetection = null;
+  }
+}
+
+async function detectNetwork(requestWifiAccess = false): Promise<void> {
+  await _detectNetwork("detect", detectResult, "网络检测失败", requestWifiAccess);
 }
 
 async function _detectNetwork(
-  _editor: boolean,
   busyKey: "detect" | "editorDetect",
-  resultKey: typeof detectResult | typeof editorDetectResult,
+  result: typeof detectResult,
   errorLabel: string,
-  fallback: NetworkDetectResult,
+  requestWifiAccess: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (busy[busyKey]) return;
   busy[busyKey] = true;
-  (resultKey as typeof detectResult).value = null;
+  result.value = null;
   try {
-    const data = await profilesApi.detect();
-    (resultKey as typeof detectResult).value = data;
+    const data = await profilesApi.detect(requestWifiAccess, signal);
+    if (!signal?.aborted) result.value = data;
   } catch (error) {
-    (resultKey as typeof detectResult).value = fallback;
+    if (signal?.aborted) return;
+    result.value = "failed";
     frontendLogger.error("profiles", errorLabel, error);
   } finally {
-    busy[busyKey] = false;
+    if (!signal?.aborted) busy[busyKey] = false;
   }
 }
 
@@ -424,6 +447,8 @@ export function useProfiles() {
   return {
     profiles,
     profilesLoading,
+    profilesLoaded,
+    profilesLoadFailed,
     activeProfileId,
     autoSwitch,
     editingProfile,
@@ -437,6 +462,7 @@ export function useProfiles() {
     openActiveProfileForEdit,
     saveProfile,
     profileSaving,
+    profileOpening,
     deleteProfile,
     setActiveProfile,
     detectNetworkForEditor,

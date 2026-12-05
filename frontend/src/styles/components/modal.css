@@ -66,6 +66,7 @@
 
 .modal-header {
   display: flex;
+  flex: none;
   justify-content: space-between;
   align-items: center;
   padding: 20px var(--space-lg);
@@ -83,10 +84,14 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   flex: 1;
+  min-height: 0;
 }
 
 .modal-footer {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: 12px;
   padding: var(--space-md) var(--space-lg);
@@ -218,6 +223,7 @@
 
 .confirm-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 12px;
 }

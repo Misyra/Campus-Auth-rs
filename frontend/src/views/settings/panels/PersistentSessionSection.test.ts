@@ -1,30 +1,10 @@
 // @vitest-environment happy-dom
-/**
- * PersistentSessionSection 行为测试（createApp 直挂，免 @vue/test-utils，
- * 与 NetworkDiagnosticsPanel.test.ts 同范式）。
- *
- * 锁定配置会话编排的关键分支：
- * - 分区渲染：开关随草稿开/关、已有录制数展示、按钮文案（打开/重新录制）；
- * - 开关交互：点击即写回草稿（走既有方案保存通道，本组件不直接发 PUT）；
- * - start 成功 → 横幅（指引 + 完成/放弃）→ 完成配置 → stop 落盘 →
- *   开关自动勾选 + 录制数展示 + sessionStopped 通知宿主刷新；
- * - 409 占用 → 固定文案「已有配置会话进行中」（不透传后端 message）；
- * - 失败三分支：409 固定文案 / 后端中文 message 直显 / 网络异常兜底文案；
- * - 放弃路径：调 stop（?discard=true，后端不落盘录制）关浏览器但**不采纳**返回
- *   （开关不动、录制数不更新、不通知宿主）；stop 409（会话已消失）静默收场；
- * - discard 请求契约：放弃 URL 带 discard=true，完成配置 URL 不带；
- * - 完成配置失败：横幅保留可重试，放弃可退出；
- * - 截断提示；未保存方案只给指引；start 进行中防连点。
- * - 自由浏览（打开浏览器）：未启用持久会话时禁用并提示；启用后 start 带
- *   `?record=false`，横幅为自由浏览文案且只有「关闭浏览器」（走 discard=true）；
- *   409 占用走 toast 固定文案「配置会话进行中，请先关闭」；不写草稿、不通知宿主。
- */
+/** 浏览器设置中的全局持久会话开关、录制和自由浏览。 */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createApp, nextTick, reactive, type App } from "vue";
+import { createApp, nextTick, type App } from "vue";
 import PersistentSessionSection from "./PersistentSessionSection.vue";
 import { useToast } from "@/composables/useToast";
-import type { RecordedAction } from "@/api/types";
-import type { PersistentSessionDraft } from "./PersistentSessionSection.vue";
+import type { PersistentBrowserSessionStatus } from "@/api/types";
 
 /** 构造 JSON 响应（与 client.test.ts 同款桩） */
 function jsonResponse(body: unknown, init: { status?: number } = {}): Response {
@@ -33,41 +13,23 @@ function jsonResponse(body: unknown, init: { status?: number } = {}): Response {
     ok: status >= 200 && status < 300,
     status,
     headers: new Headers({ "content-type": "application/json" }),
-    json: async () => body,
+    json: async () => structuredClone(body),
     text: async () => JSON.stringify(body),
   } as unknown as Response;
 }
 
-/** 三个录制动作样例（点击 + select 混合，形状与 Worker 录制契约一致；
- *  RecordedAction 是按 type 判别的联合类型，两类动作须分支构造） */
-function makeActions(count: number): RecordedAction[] {
-  return Array.from({ length: count }, (_, i): RecordedAction =>
-    i % 2 === 0
-      ? { type: "click", selector: `#login-submit-${i}`, strategy: "id", ts: 1700000000000 + i }
-      : { type: "change", selector: `#login-submit-${i}`, strategy: "id", ts: 1700000000000 + i, value: "cmcc" },
-  );
-}
-
 let app: App | null = null;
+let initialStatus: PersistentBrowserSessionStatus;
+let activeProfile: string;
+let requestHandler: (url: string, init?: RequestInit) => Promise<Response>;
 
-/** 直挂宿主：reactive 草稿（组件原地改成员字段需响应式才能触发重渲染） */
-function mountHost(
-  opts: { draft?: Partial<PersistentSessionDraft>; profileId?: string; onStopped?: () => void } = {},
-): PersistentSessionDraft {
-  const draft = reactive<PersistentSessionDraft>({
-    persistent_session_enabled: false,
-    recorded_actions: [],
-    ...opts.draft,
-  });
+async function mountHost(status: Partial<PersistentBrowserSessionStatus> = {}): Promise<void> {
+  initialStatus = { enabled: false, recorded_count: 0, active_session: null, ...status };
   const container = document.createElement("div");
   document.body.appendChild(container);
-  app = createApp(PersistentSessionSection, {
-    modelValue: draft,
-    profileId: opts.profileId,
-    ...(opts.onStopped ? { onSessionStopped: opts.onStopped } : {}),
-  });
+  app = createApp(PersistentSessionSection);
   app.mount(container);
-  return draft;
+  await settle();
 }
 
 function flush(): Promise<void> {
@@ -81,10 +43,10 @@ async function settle(): Promise<void> {
 }
 
 /** 安装 fetch 桩，返回 mock 供断言调用次数 */
-function stubFetch(handler: (url: string) => Promise<Response>): ReturnType<typeof vi.fn> {
-  const fetchMock = vi.fn(async (url: string | URL) => handler(String(url)));
-  vi.stubGlobal("fetch", fetchMock);
-  return fetchMock;
+function stubFetch(handler: typeof requestHandler) {
+  const mock = vi.fn(handler);
+  requestHandler = mock;
+  return mock;
 }
 
 function click(testId: string): HTMLButtonElement {
@@ -101,6 +63,18 @@ function toggleChecked(): string | null {
 }
 
 beforeEach(() => {
+  activeProfile = "dorm";
+  stubFetch((url) => Promise.reject(new Error(`未预期的请求 ${url}`)));
+  vi.stubGlobal("fetch", vi.fn((input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/browser/persistent-session") && init?.method !== "PUT") {
+      return Promise.resolve(jsonResponse({ data: initialStatus }));
+    }
+    if (url.endsWith("/api/profiles")) {
+      return Promise.resolve(jsonResponse({ data: { active_profile: activeProfile, profiles: {} } }));
+    }
+    return requestHandler(url, init);
+  }));
   document.body.innerHTML = "";
   sessionStorage.clear();
   // 预置 token：组件内 API 调用不再触发 ensureAuthToken 的回环 local-token 探测，
@@ -118,73 +92,104 @@ afterEach(() => {
 });
 
 describe("PersistentSessionSection", () => {
-  it("关态渲染：开关未勾选、无录制数、按钮为「打开浏览器配置」", () => {
-    mountHost({ profileId: "dorm" });
-    expect(toggleChecked()).toBe("false");
-    expect(document.querySelector('[data-testid="session-count"]')).toBeNull();
-    const start = document.querySelector<HTMLButtonElement>('[data-testid="session-start"]');
-    expect(start?.textContent).toContain("打开浏览器配置");
+  it("恢复原方案的录制并带会话标识结算", async () => {
+    const fetchMock = stubFetch(async () => jsonResponse({
+      data: { recorded_count: 1, truncated: false, persistent_session_enabled: true },
+    }));
+    activeProfile = "home";
+    await mountHost({ enabled: true, active_session: { profile_id: "dorm", session_id: "click-1", mode: "click" } });
+    click("session-finish");
+    await settle();
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/profiles/dorm/config-session/stop?session_id=click-1",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(document.querySelector('[data-testid="session-count"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="session-banner"]')).toBeNull();
   });
 
-  it("开态渲染：开关勾选、录制数展示、按钮变为「重新录制」", () => {
-    mountHost({ profileId: "dorm", draft: { persistent_session_enabled: true, recorded_actions: makeActions(3) } });
+  it("会话已更换时恢复新会话，保留新的关闭入口", async () => {
+    const fetchMock = stubFetch(async () => {
+      initialStatus.active_session = { profile_id: "home", session_id: "browse-2", mode: "browse" };
+      return jsonResponse({ error: { message: "配置会话已更换，请重新读取状态" } }, { status: 409 });
+    });
+    await mountHost({ active_session: { profile_id: "dorm", session_id: "click-1", mode: "click" } });
+    click("session-finish");
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-testid="session-close"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="session-finish"]')).toBeNull();
+  });
+
+  it("关态渲染：开关未勾选、无录制数、按钮为「录制登录点击」", async () => {
+    await mountHost();
+    expect(toggleChecked()).toBe("false");
+    expect(document.querySelector('[data-testid="session-count"]')).toBeNull();
+    const start = document.querySelector<HTMLButtonElement>('[data-testid="session-start"]');
+    expect(start?.textContent).toContain("录制登录点击");
+    expect(document.querySelector('[data-testid="session-banner"]')).toBeNull();
+  });
+
+  it("开态渲染：开关勾选、录制数展示、按钮变为「录制登录点击」", async () => {
+    await mountHost({ enabled: true, recorded_count: 3 });
     expect(toggleChecked()).toBe("true");
     const count = document.querySelector('[data-testid="session-count"]');
-    expect(count?.textContent).toContain("已录制 3 个动作");
+    expect(count?.textContent).toContain("已录制");
     const start = document.querySelector<HTMLButtonElement>('[data-testid="session-start"]');
-    expect(start?.textContent).toContain("重新录制");
+    expect(start?.textContent).toContain("录制登录点击");
   });
 
-  it("开关点击写回草稿（保存通道字段，组件不发 PUT）", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    const draft = mountHost({ profileId: "dorm" });
+  it("开关点击立即保存全局设置", async () => {
+    const fetchMock = stubFetch(async () =>
+      jsonResponse({ data: { enabled: true, recorded_count: 0 } }),
+    );
+    await mountHost();
     click("session-toggle");
-    await flush();
-    expect(draft.persistent_session_enabled).toBe(true);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      "/api/browser/persistent-session",
+      expect.objectContaining({ method: "PUT", body: JSON.stringify({ enabled: true }) }),
+    );
     expect(toggleChecked()).toBe("true");
-    // 全程只挂载组件，不应有任何请求发出（保存走宿主的方案保存通道）
-    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("start 成功 → 横幅指引 → 完成配置 → 开关勾选 + 录制数 + 通知宿主", async () => {
+  it("录制完成后保存全局设置，停止请求仍使用录制来源方案", async () => {
     const stopUrls: string[] = [];
     const fetchMock = stubFetch((url) => {
-      if (url.includes("/api/profiles/dorm/config-session/start")) {
+      if (url.includes("/api/profiles/dorm/config-session/start?click_only=true")) {
         return Promise.resolve(jsonResponse({ data: { started: true } }));
       }
       if (url.includes("/api/profiles/dorm/config-session/stop")) {
         stopUrls.push(url);
         return Promise.resolve(
-          jsonResponse({ data: { recorded_count: 2, truncated: false, persistent_session_enabled: true } }),
+          jsonResponse({ data: { recorded_count: 1, truncated: false, persistent_session_enabled: false } }),
         );
       }
       return Promise.reject(new Error(`unexpected url: ${url}`));
     });
-    let stoppedEmitted = 0;
-    const draft = mountHost({ profileId: "dorm", onStopped: () => stoppedEmitted++ });
+    await mountHost();
 
     click("session-start");
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     // 横幅出现且带冻结指引文案；start 按钮进入禁用态
     const banner = document.querySelector('[data-testid="session-banner"]');
-    expect(banner?.textContent).toContain("在打开的浏览器中登录门户（勾选门户的记住密码）");
-    expect(banner?.textContent).toContain("完成配置");
+    expect(banner?.textContent).toContain("在浏览器里点一次登录，再回这里保存");
+    expect(banner?.textContent).toContain("保存登录点击");
     expect(document.querySelector<HTMLButtonElement>('[data-testid="session-start"]')?.disabled).toBe(true);
 
+    activeProfile = "home";
     click("session-finish");
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    // 完成配置 = 落盘采纳：stop 不带 discard 参数
+    // 保存登录点击 = 落盘采纳：stop 不带 discard 参数
     expect(stopUrls).toHaveLength(1);
+    expect(stopUrls[0]).toContain("/api/profiles/dorm/config-session/stop");
     expect(stopUrls[0]).not.toContain("discard");
-    // 横幅收场；开关随 stop 响应自动勾选（写回草稿）；录制数来自响应计数
+    // 横幅收场；开关随 stop 响应自动勾选；录制数来自响应计数
     expect(document.querySelector('[data-testid="session-banner"]')).toBeNull();
-    expect(draft.persistent_session_enabled).toBe(true);
-    expect(toggleChecked()).toBe("true");
-    expect(document.querySelector('[data-testid="session-count"]')?.textContent).toContain("已录制 2 个动作");
-    expect(stoppedEmitted).toBe(1);
+    expect(toggleChecked()).toBe("false");
+    expect(document.querySelector('[data-testid="session-count"]')?.textContent).toContain("已录制");
   });
 
   it("start 409 显示固定文案，不透传后端 message", async () => {
@@ -193,7 +198,7 @@ describe("PersistentSessionSection", () => {
         jsonResponse({ error: { code: "CONFLICT", message: "已存在活跃配置会话" } }, { status: 409 }),
       ),
     );
-    mountHost({ profileId: "dorm" });
+    await mountHost();
     click("session-start");
     await settle();
     const alert = document.querySelector('[data-testid="session-error"]');
@@ -209,17 +214,14 @@ describe("PersistentSessionSection", () => {
     stubFetch(() =>
       Promise.resolve(jsonResponse({ error: { code: "CONFLICT", message: "已存在活跃配置会话" } }, { status: 409 })),
     );
-    mountHost({ profileId: "dorm" });
+    await mountHost();
     click("session-start");
     await settle();
     expect(document.querySelector('[data-testid="session-error"]')?.textContent).toContain("已有配置会话进行中");
 
     // 分支二：其他后端错误 → 中文 message 原样直显
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        jsonResponse({ error: { code: "INTERNAL_ERROR", message: "配置浏览器启动失败：未找到可用浏览器" } }, { status: 500 }),
-      ),
+    stubFetch(async () =>
+      jsonResponse({ error: { code: "INTERNAL_ERROR", message: "配置浏览器启动失败：未找到可用浏览器" } }, { status: 500 }),
     );
     click("session-start");
     await settle();
@@ -228,12 +230,9 @@ describe("PersistentSessionSection", () => {
     );
 
     // 分支三：网络异常（后端不可达）→ 客户端兜底文案
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => {
-        throw new TypeError("Failed to fetch");
-      }),
-    );
+    stubFetch(async () => {
+      throw new TypeError("Failed to fetch");
+    });
     click("session-start");
     await settle();
     expect(document.querySelector('[data-testid="session-error"]')?.textContent).toContain(
@@ -241,7 +240,7 @@ describe("PersistentSessionSection", () => {
     );
   });
 
-  it("放弃：调 stop（?discard=true）关浏览器但不采纳返回（开关不动、录制数不更新、不通知宿主）", async () => {
+  it("放弃：调 stop（?discard=true）关浏览器但不采纳返回（开关不动、录制数不更新）", async () => {
     const stopUrls: string[] = [];
     const fetchMock = stubFetch((url) => {
       if (url.includes("/config-session/start")) {
@@ -256,23 +255,20 @@ describe("PersistentSessionSection", () => {
       }
       return Promise.reject(new Error(`unexpected url: ${url}`));
     });
-    let stoppedEmitted = 0;
-    const draft = mountHost({ profileId: "dorm", onStopped: () => stoppedEmitted++ });
+    await mountHost();
 
     click("session-start");
     await settle();
     click("session-abandon");
     await settle();
-    // stop 已发出（浏览器确实被关掉），且带 discard=true（放弃 = 后端不落盘录制、不写方案）……
+    // stop 已发出（浏览器确实被关掉），且带 discard=true（放弃 = 后端不落盘全局录制）……
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(stopUrls).toHaveLength(1);
     expect(stopUrls[0]).toContain("discard=true");
-    // ……但返回被丢弃：开关保持关态、无录制数、横幅收场、宿主未被通知
-    expect(draft.persistent_session_enabled).toBe(false);
+    // ……但返回被丢弃：开关保持关态、无录制数、横幅收场
     expect(toggleChecked()).toBe("false");
     expect(document.querySelector('[data-testid="session-count"]')).toBeNull();
     expect(document.querySelector('[data-testid="session-banner"]')).toBeNull();
-    expect(stoppedEmitted).toBe(0);
     // 放弃路径不产生错误提示
     expect(document.querySelector('[data-testid="session-error"]')).toBeNull();
   });
@@ -288,7 +284,7 @@ describe("PersistentSessionSection", () => {
         jsonResponse({ error: { code: "NOT_FOUND", message: "无活跃配置会话" } }, { status: 409 }),
       );
     });
-    mountHost({ profileId: "dorm" });
+    await mountHost();
     click("session-start");
     await settle();
     click("session-abandon");
@@ -300,7 +296,7 @@ describe("PersistentSessionSection", () => {
     expect(document.querySelector('[data-testid="session-error"]')).toBeNull();
   });
 
-  it("完成配置失败：横幅保留可重试，放弃可退出", async () => {
+  it("保存登录点击失败：横幅保留可重试，放弃可退出", async () => {
     let stopCalls = 0;
     stubFetch((url) => {
       if (url.includes("/config-session/start")) {
@@ -317,49 +313,36 @@ describe("PersistentSessionSection", () => {
       }
       return Promise.reject(new Error(`unexpected url: ${url}`));
     });
-    const draft = mountHost({ profileId: "dorm" });
+    await mountHost();
 
     click("session-start");
     await settle();
     click("session-finish");
     await settle();
     // 首次 stop 失败：错误直显，横幅保留（会话可能仍在，可重试完成）
+    expect(toggleChecked()).toBe("false");
     expect(document.querySelector('[data-testid="session-error"]')?.textContent).toContain("录制动作落盘失败");
     expect(document.querySelector('[data-testid="session-banner"]')).not.toBeNull();
-    expect(draft.persistent_session_enabled).toBe(false);
 
     // 二次 stop 409（会话已没了）：横幅退场并说明原因，开关未被误写
     click("session-finish");
     await settle();
     expect(document.querySelector('[data-testid="session-banner"]')).toBeNull();
     expect(document.querySelector('[data-testid="session-error"]')?.textContent).toContain("无活跃配置会话");
-    expect(draft.persistent_session_enabled).toBe(false);
   });
 
-  it("stop 截断：显示截断警告与保留数量", async () => {
-    stubFetch((url) => {
-      if (url.includes("/config-session/start")) {
-        return Promise.resolve(jsonResponse({ data: { started: true } }));
-      }
-      return Promise.resolve(
-        jsonResponse({ data: { recorded_count: 30, truncated: true, persistent_session_enabled: true } }),
-      );
-    });
-    mountHost({ profileId: "dorm" });
+  it("未录到点击时保留已有录制，并可重新开始", async () => {
+    stubFetch(async (url) => url.includes("/config-session/start")
+      ? jsonResponse({ data: { started: true } })
+      : jsonResponse({ error: { code: "BAD_REQUEST", message: "没有录到登录点击，原录制已保留" } }, { status: 400 }));
+    await mountHost({ recorded_count: 1 });
     click("session-start");
     await settle();
     click("session-finish");
     await settle();
-    expect(document.querySelector('[data-testid="session-truncated"]')?.textContent).toContain("仅保留前 30 个动作");
-    expect(document.querySelector('[data-testid="session-count"]')?.textContent).toContain("已录制 30 个动作");
-  });
-
-  it("新建未保存方案：无 start 按钮，仅提示先保存", () => {
-    mountHost({});
-    expect(document.querySelector('[data-testid="session-start"]')).toBeNull();
-    expect(document.querySelector(".session-actions")?.textContent).toContain("保存方案后才能打开配置浏览器");
-    // 开关仍可编辑（随方案创建载荷落盘）
-    expect(toggleChecked()).toBe("false");
+    expect(document.querySelector('[data-testid="session-error"]')?.textContent).toContain("没有录到登录点击");
+    expect(document.querySelector('[data-testid="session-count"]')?.textContent).toContain("已录制");
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="session-start"]')?.disabled).toBe(false);
   });
 
   it("start 进行中防连点：按钮禁用且重复点击只发一次请求", async () => {
@@ -370,7 +353,7 @@ describe("PersistentSessionSection", () => {
           release = () => resolve(jsonResponse({ data: { started: true } }));
         }),
     );
-    mountHost({ profileId: "dorm" });
+    await mountHost();
     const button = click("session-start");
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -389,19 +372,23 @@ describe("PersistentSessionSection", () => {
 
   // ============ 自由浏览（打开浏览器，record=false）============
 
-  it("自由浏览：未启用持久会话时按钮禁用并提示，点击不发请求", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    mountHost({ profileId: "dorm", draft: { persistent_session_enabled: false } });
-    const open = document.querySelector<HTMLButtonElement>('[data-testid="session-open"]');
-    expect(open, "已保存方案应渲染自由浏览按钮").not.toBeNull();
-    expect(open?.disabled).toBe(true);
-    expect(document.querySelector('[data-testid="session-open-hint"]')?.textContent).toContain(
-      "启用持久会话并保存方案",
-    );
-    // disabled 元素 click 不派发（happy-dom 同真实 DOM 语义）+ 组件守卫早退双保险
-    open!.click();
-    await flush();
-    expect(fetchSpy).not.toHaveBeenCalled();
+  it("关闭自动登录时也可先打开浏览器，再切换到点击录制", async () => {
+    const fetchMock = stubFetch(async (url) => url.includes("/config-session/stop")
+      ? jsonResponse({ error: { code: "CONFLICT", message: "无活跃配置会话" } }, { status: 409 })
+      : jsonResponse({ data: { started: true } }));
+    await mountHost();
+    click("session-open");
+    await settle();
+    expect(document.querySelector('[data-testid="session-banner"]')?.textContent).toContain("浏览器已打开");
+    click("session-start");
+    await settle();
+    expect(fetchMock.mock.calls.map(([url]) => url.split("/config-session/")[1])).toEqual([
+      "start?record=false",
+      "stop?discard=true",
+      "start?click_only=true",
+    ]);
+    expect(document.querySelector('[data-testid="session-banner"]')?.textContent).toContain("正在录制登录点击");
+    expect(toggleChecked()).toBe("false");
   });
 
   it("自由浏览：start 带 ?record=false，横幅为自由浏览文案，关闭浏览器走 discard=true", async () => {
@@ -416,33 +403,26 @@ describe("PersistentSessionSection", () => {
         jsonResponse({ data: { recorded_count: 0, truncated: false, persistent_session_enabled: true } }),
       );
     });
-    let stoppedEmitted = 0;
-    const draft = mountHost({
-      profileId: "dorm",
-      draft: { persistent_session_enabled: true, recorded_actions: makeActions(2) },
-      onStopped: () => stoppedEmitted++,
-    });
+    await mountHost({ enabled: true, recorded_count: 2 });
 
     click("session-open");
     await settle();
     // start 契约：自由浏览必须带 record=false（后端不注入录制器）
     expect(urls.some((u) => u.includes("/config-session/start?record=false"))).toBe(true);
-    // 横幅为自由浏览文案 + 只有「关闭浏览器」（无完成配置/放弃录制动作）
+    // 横幅为自由浏览文案 + 只有「关闭浏览器」（无保存登录点击/放弃录制动作）
     const banner = document.querySelector('[data-testid="session-banner"]');
     expect(banner?.textContent).toContain("浏览器已打开");
-    expect(banner?.textContent).toContain("直接关闭浏览器窗口");
+    expect(banner?.textContent).toContain("用同一份数据重新打开浏览器");
     expect(document.querySelector('[data-testid="session-close"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="session-finish"]')).toBeNull();
     expect(document.querySelector('[data-testid="session-abandon"]')).toBeNull();
 
     click("session-close");
     await settle();
-    // 关闭走 discard=true；不写草稿、既有录制数展示不动、不通知宿主
+    // 关闭走 discard=true；既有录制数展示不动
     expect(urls.some((u) => u.includes("/config-session/stop?discard=true"))).toBe(true);
     expect(document.querySelector('[data-testid="session-banner"]')).toBeNull();
-    expect(draft.persistent_session_enabled).toBe(true);
-    expect(document.querySelector('[data-testid="session-count"]')?.textContent).toContain("已录制 2 个动作");
-    expect(stoppedEmitted).toBe(0);
+    expect(document.querySelector('[data-testid="session-count"]')?.textContent).toContain("已录制");
     expect(document.querySelector('[data-testid="session-error"]')).toBeNull();
   });
 
@@ -453,7 +433,7 @@ describe("PersistentSessionSection", () => {
       ),
     );
     const { toast } = useToast();
-    mountHost({ profileId: "dorm", draft: { persistent_session_enabled: true } });
+    await mountHost({ enabled: true });
     click("session-open");
     await settle();
     expect(toast.message).toBe("配置会话进行中，请先关闭");
@@ -472,7 +452,7 @@ describe("PersistentSessionSection", () => {
         jsonResponse({ error: { code: "CONFLICT", message: "无活跃配置会话" } }, { status: 409 }),
       );
     });
-    mountHost({ profileId: "dorm", draft: { persistent_session_enabled: true } });
+    await mountHost({ enabled: true });
     click("session-open");
     await settle();
     click("session-close");

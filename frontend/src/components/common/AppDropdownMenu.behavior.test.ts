@@ -29,7 +29,7 @@ async function settle(): Promise<void> {
 }
 
 /** 宿主组件：触发按钮 + 外部按钮 + 两项菜单，select 动作记录到 actions */
-function mountMenu(): { actions: string[] } {
+function mountMenu(onCloseAutoFocus?: (event: Event) => void): { actions: string[] } {
   const actions: string[] = [];
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -39,7 +39,7 @@ function mountMenu(): { actions: string[] } {
         return () =>
           h("div", [
             h("button", { id: "outside", type: "button" }, "外部按钮"),
-            h(AppDropdownMenu, undefined, {
+            h(AppDropdownMenu, { onCloseAutoFocus }, {
               trigger: () => h("button", { id: "menu-trigger", type: "button" }, "⋯"),
               default: () => [
                 h(AppDropdownMenuItem, { onSelect: () => actions.push("first") }, () => "动作一"),
@@ -165,6 +165,20 @@ describe("AppDropdownMenu 行为层（E6）", () => {
     await settle();
     expect(actions).toEqual(["second"]);
     expect(document.querySelector(".tsk-menu")).toBeNull();
+  });
+
+  it("选中操作后可以把焦点交给菜单外的结果区", async () => {
+    const { actions } = mountMenu((event) => {
+      if (!actions.length) return;
+      event.preventDefault();
+      document.getElementById("outside")!.focus();
+    });
+    await openMenu();
+    menuContent().querySelector<HTMLButtonElement>("button[role='menuitem']")!.click();
+    await settle();
+    expect(actions).toEqual(["first"]);
+    expect(document.querySelector(".tsk-menu")).toBeNull();
+    expect(document.activeElement).toBe(document.getElementById("outside"));
   });
 });
 

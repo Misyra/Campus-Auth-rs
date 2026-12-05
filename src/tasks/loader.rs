@@ -486,7 +486,11 @@ impl TaskManager {
 
     /// 保存 `.order.json`
     pub async fn save_order(&self, order: &OrderData) -> Result<(), TaskError> {
-        if let Some(invalid) = order.order.iter().find(|id| !is_valid_task_id(id)) {
+        if let Some(invalid) = order
+            .order
+            .iter()
+            .find(|id| !is_valid_task_id(id) && !is_valid_legacy_py_id(id))
+        {
             return Err(TaskError::InvalidTaskId(invalid.clone()));
         }
         let _guard = self.lock.lock().await;

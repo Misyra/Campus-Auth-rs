@@ -13,22 +13,19 @@
  * 先把四份单测补齐（useTasks / useScripts 的面板测试），再动这一步；替换是机械的：
  * 各面板只剩"注入口径"——什么算有改动、什么算发不出去、往哪儿落盘。
  *
- * 2026-09-24 收尾补的两条判据（都属"同一份草稿有两发请求在飞"这一类）：
- * 1. **同一份载荷不发两遍**：debounce 到点会清掉 `pendingChanges`，而基线要等响应才
- *    更新，于是"在途"这段窗口里 `flush` 会重复发一次；定时任务的第二发 POST 会吃 409
- *    （用户看到一句假的"已存在"，任务其实建成功了）。改为按**在途载荷指纹**比对。
- * 2. **被顶掉的那一发成功也算数**：`onSaved` 表达的是"这份草稿已经在磁盘上"这一事实，
- *    与"由哪一发接管界面态"无关；只在最后那一发里调用的话，被顶掉的首次创建永远不翻
- *    `_isNew` → 定时任务此后每次自动保存都 POST 一个已存在的 id（409 卡死）。
- *    `detached` 仍然不调 `onSaved`：那时共享状态已经属于新草稿了。
+ * 同一任务的写入逐笔等待确认。等待期间重新读取草稿，避免旧请求覆盖新内容，
+ * 也让首次创建后的后续写入复用已保存状态。不同任务的写入仍可并行。
  */
 
-import { ref, watch, type Ref } from "vue";
+import { computed, ref, watch, type ComputedRef, type Ref } from "vue";
 import { extractApiError } from "../api/client";
 import { frontendLogger } from "./logger";
 
 /** 自动保存状态机：idle（无在途保存）→ saving（请求在途）→ saved（最近一次成功） */
 export type AutosaveState = "idle" | "saving" | "saved" | "error";
+
+/** 编辑器展示的状态，包含防抖期间尚未发送的改动。 */
+export type AutosaveDisplayState = AutosaveState | "pending";
 
 /** 自动保存 debounce（毫秒）：打字停顿半秒即落盘 */
 export const AUTOSAVE_DEBOUNCE_MS = 500;
@@ -52,7 +49,7 @@ export interface AutosaveLabel {
  * 返回列表却找不到）。只在空闲态区分——保存中 / 刚保存成功之后它已经存在了。
  */
 export function autosaveLabel(
-  state: AutosaveState,
+  state: AutosaveDisplayState,
   gaps: readonly string[] = [],
   isNew = false,
 ): AutosaveLabel {
@@ -66,10 +63,12 @@ export function autosaveLabel(
     };
   }
   switch (state) {
+    case "pending":
+      return { text: "等待保存…", cls: "tsk-autosave pending" };
     case "saved":
       return { text: "已保存 · 刚刚", cls: "tsk-autosave saved" };
     case "error":
-      return { text: "保存失败，修改后自动重试", cls: "tsk-autosave error" };
+      return { text: "保存失败", cls: "tsk-autosave error" };
     default:
       return isNew
         ? { text: "尚未创建 · 改动后自动保存", cls: "tsk-autosave" }
@@ -99,6 +98,7 @@ export interface AutosaveSpec<TDraft> {
   /**
    * 真正落盘，**含落盘后的列表刷新**——列表里的调度摘要 / 下次执行时间由后端回填，
    * 不刷新就不准，它属于"这次落盘带来的可见后果"。抛错 = 失败。
+   * 收到的是提交时的草稿快照，避免异步持久化读到后续编辑。
    */
   persist(draft: TDraft): Promise<void>;
   /** 落盘成功后的界面态修正（`_isNew` 翻转、清 JSON 错误提示等）；detached 时不调用 */
@@ -113,20 +113,28 @@ export interface AutosaveSpec<TDraft> {
 
 export interface AutosaveController<TDraft> {
   autosaveState: Ref<AutosaveState>;
+  /** 当前草稿的展示状态，不受后台保存的其他任务影响。 */
+  displayState: ComputedRef<AutosaveDisplayState>;
+  /** 当前草稿有未落盘内容，或仍在等待写入完成。 */
+  hasUnsavedChanges: ComputedRef<boolean>;
   /** 登记基线：「当前草稿的内容 == 磁盘上的那份」（打开已存在对象 / 新建种子后调用） */
   markBaseline(draft: TDraft): void;
   /** 登记「磁盘上还没有它 / 已知与磁盘不同步」（导入覆盖的场景）：下一次变更必定落盘 */
   markUnsaved(): void;
   /** 立即落盘（模板替换这类程序化改动，不等 debounce） */
   saveNow(draft: TDraft): Promise<void>;
+  /** 用当前草稿立即重试上一次失败的写入。 */
+  retry(): Promise<void>;
   /**
    * 冲刷在途 debounce（换编辑对象 / 关闭编辑器前调用）。
+   *
+   * 返回值表示关闭时是否可以安全丢弃当前草稿。
    *
    * @param reason `close` = 关闭编辑器：被闸口拦下时出声，否则「退出即生效」在缺口态下
    *   变成静默丢弃；`switch` = 换编辑对象：不接管状态机也不提示（见 `run` 的 detached），
    *   用户只是在列表里点另一条，不该被弹一句。
    */
-  flush(reason: "switch" | "close"): Promise<void>;
+  flush(reason: "switch" | "close"): Promise<boolean>;
   /** 清空编辑器状态（删除 / 放弃新建等无需再保存的场景）；顺带关掉草稿，见 `clear` */
   clear(): void;
 }
@@ -150,8 +158,8 @@ export function createAutosaveController<TDraft>(
 ): AutosaveController<TDraft> {
   const autosaveState = ref<AutosaveState>("idle");
   let timer: ReturnType<typeof setTimeout> | null = null;
-  /** 在途请求序号：新变更到达时旧响应作废，避免「慢请求后到覆盖新状态」 */
-  let seq = 0;
+  /** 编辑器切换草稿时，让旧写入退出界面状态更新。 */
+  let editorGeneration = 0;
   /** 距上次成功落盘是否又有改动（决定要不要补一发保存） */
   let pendingChanges = false;
   /**
@@ -161,17 +169,29 @@ export function createAutosaveController<TDraft>(
    * 按 id 判会把"新建"当成"换了个编辑对象"从而永不排期；而指纹比较顺带解决两件事——
    * **新建后什么都没改就不落盘**、以及"内容改回原样也不必再发一次请求"。
    */
-  let lastSavedFingerprint: string | null = null;
-  /**
-   * 正在发送 / 等待响应的那一发（序号 + 载荷指纹）。
-   *
-   * 用途只有一个：**同一份载荷不要发两遍**。debounce 到点那一刻会把 `pendingChanges`
-   * 置回 false，而 `lastSavedFingerprint` 要等响应才更新——于是"已经发出、响应还没回"
-   * 这段时间里，判据看不出有一发在路上，`flush`（换编辑对象 / 关闭编辑器）会再发一次
-   * 一模一样的请求。对三个 PUT 面板是白跑一趟，对**定时任务**则是第二次 POST 一个刚被
-   * 建出来的 id → 409，用户看到一句"已存在"的红字（任务其实建成功了）。
-   */
-  let inFlight: { seq: number; mark: string } | null = null;
+  const lastSavedFingerprint = ref<string | null>(null);
+  const writesInFlight = ref(0);
+  const hasDraftChanges = computed(() => {
+    const draft = spec.draft.value;
+    if (!draft) return false;
+    const mark = spec.fingerprintOf(draft);
+    return mark === null || mark !== lastSavedFingerprint.value;
+  });
+  const hasUnsavedChanges = computed(() => writesInFlight.value > 0 || hasDraftChanges.value);
+  const displayState = computed<AutosaveDisplayState>(() => {
+    const state = autosaveState.value;
+    if (state === "saving") return state;
+    if (hasDraftChanges.value) return state === "error" ? state : "pending";
+    return state === "error" ? "idle" : state;
+  });
+  type Write = { mark: string; draft: TDraft; done: Promise<boolean> };
+  const writes = new Map<string, Write>();
+
+  // 正在写入的内容可能与上次确认的基线不同，期间改回原值仍需补写。
+  function expectedFingerprint(draft: TDraft): string | null {
+    const writing = writes.get(spec.idOf(draft).trim());
+    return writing?.draft === draft ? writing.mark : lastSavedFingerprint.value;
+  }
 
   function stopTimer(): void {
     if (timer) {
@@ -181,26 +201,20 @@ export function createAutosaveController<TDraft>(
   }
 
   function markBaseline(draft: TDraft): void {
+    editorGeneration += 1;
     stopTimer();
     pendingChanges = false;
-    lastSavedFingerprint = spec.fingerprintOf(draft);
+    lastSavedFingerprint.value = spec.fingerprintOf(draft);
     autosaveState.value = "idle";
   }
 
-  /**
-   * 复位状态机（不动草稿 ref）。
-   *
-   * 顺带让在途那一发作废（`seq` 前进）：`markUnsaved` / `clear` 之后这份草稿的
-   * 归属已经变了，前一发回来时不该再写基线或状态字。注意这**不能**撤回已经发出的
-   * 请求——「放弃新建」时那一发仍会把文件创建出来，这是接口的硬限制（要真取消得引入
-   * AbortController），故放弃路径的提示文案不要承诺"什么都没写"。
-   */
+  /** 复位编辑器状态。已提交的写入仍在进行，但其回执不能更新新草稿。 */
   function resetMachine(): void {
     stopTimer();
     pendingChanges = false;
-    lastSavedFingerprint = null;
+    lastSavedFingerprint.value = null;
     autosaveState.value = "idle";
-    seq += 1;
+    editorGeneration += 1;
   }
 
   function markUnsaved(): void {
@@ -220,60 +234,67 @@ export function createAutosaveController<TDraft>(
     spec.draft.value = null;
   }
 
-  /**
-   * 落盘核心。
-   *
-   * `detached`：换编辑对象时补发的那一发（见 `flush`）。旧草稿的响应回到浏览器时新草稿
-   * 已经在编辑中，此时共享状态（基线 / 状态字 / `_isNew`）都不该再被它改写——基线被旧
-   * 草稿覆盖会让新草稿被误判成"有改动"，凭空写一次刚新建、用户还没碰过的任务。列表刷新
-   * 与失败提示照旧保留。
-   */
+  /** 等待同一任务的旧写入完成，再读取最新草稿并提交。 */
   async function run(draft: TDraft, detached: boolean): Promise<void> {
-    if (spec.blockReasonOf(draft) !== null) {
-      // 闸口拦下：不报错、不打扰编辑（缺口由编辑页的提示条与状态字表达，用户正在逐项填）
-      if (!detached) autosaveState.value = "idle";
+    if (detached && spec.blockReasonOf(draft) !== null) return;
+    const requestedDraft = detached ? JSON.parse(JSON.stringify(draft)) as TDraft : draft;
+    const generation = editorGeneration;
+    const startingBaseline = lastSavedFingerprint.value;
+    const ownsDraft = () => generation === editorGeneration && spec.draft.value === draft;
+    let id = spec.idOf(requestedDraft).trim();
+    let savedMark: string | undefined;
+
+    let writing = writes.get(id);
+    while (writing) {
+      if (detached && writing.draft === draft && writing.mark === spec.fingerprintOf(requestedDraft)) return;
+      if (await writing.done) savedMark = writing.mark;
+      if (!detached && !ownsDraft()) return;
+      const currentId = spec.idOf(requestedDraft).trim();
+      if (currentId !== id) {
+        id = currentId;
+        savedMark = undefined;
+      }
+      writing = writes.get(id);
+    }
+
+    const mark = spec.fingerprintOf(requestedDraft);
+    const baseline = savedMark ?? (ownsDraft() ? lastSavedFingerprint.value : startingBaseline);
+    if ((!detached && spec.blockReasonOf(draft) !== null) || mark === null || mark === baseline) {
+      if (!detached && ownsDraft() && autosaveState.value === "saving") autosaveState.value = "idle";
       return;
     }
-    const mark = spec.fingerprintOf(draft);
-    if (mark === null || mark === lastSavedFingerprint) {
-      // 载荷构造不出来，或与磁盘上那份完全一致（新建后未改 / 改动被改回原样）：不发请求
-      if (!detached) autosaveState.value = "idle";
-      return;
-    }
-    if (inFlight?.mark === mark) {
-      // 同一份内容已经在路上：再发一遍只会拿到同一个结果（定时任务是 409 红字）
-      return;
-    }
-    const mine = ++seq;
-    inFlight = { seq: mine, mark };
+
+    const request: Write = { mark, draft, done: Promise.resolve(false) };
+    writes.set(id, request);
+    writesInFlight.value += 1;
     if (!detached) autosaveState.value = "saving";
-    try {
-      await spec.persist(draft);
-      if (inFlight?.seq === mine) inFlight = null;
-      // 落盘成功是**关于这份草稿的事实**（它现在就在磁盘上），与"由哪一发接管界面态"
-      // 无关：被后一发顶掉的那一发若不算数，`_isNew` 就永远是 true，定时任务之后每次
-      // 自动保存都会 POST 一个已存在的 id（409 卡死）。调用条件只保留"这份草稿还在
-      // 编辑器里"——已被 clear / 切走的草稿，它的界面态不再属于任何人。
-      if (!detached && spec.draft.value === draft) spec.onSaved?.(draft);
-      if (mine !== seq) return; // 已有更新的变更接管了状态机
-      if (!detached) {
-        lastSavedFingerprint = mark;
-        autosaveState.value = "saved";
+    const ownsWrite = () => ownsDraft() && spec.idOf(draft).trim() === id;
+    request.done = (async () => {
+      try {
+        const snapshot = detached ? requestedDraft : JSON.parse(JSON.stringify(draft)) as TDraft;
+        await spec.persist(snapshot);
+        if (!detached && ownsWrite()) {
+          lastSavedFingerprint.value = mark;
+          spec.onSaved?.(draft);
+          autosaveState.value = spec.fingerprintOf(draft) === mark ? "saved" : "idle";
+        }
+        return true;
+      } catch (error) {
+        const message = extractApiError(error, "自动保存失败");
+        frontendLogger.error(spec.logScope, `自动保存失败: ${id}`, error);
+        if (detached || !ownsWrite()) {
+          spec.toast(false, `${spec.detachedSubject}的改动未保存：${message}`);
+        } else {
+          autosaveState.value = "error";
+          spec.toast(false, message);
+        }
+        return false;
+      } finally {
+        writes.delete(id);
+        writesInFlight.value -= 1;
       }
-    } catch (error) {
-      if (inFlight?.seq === mine) inFlight = null;
-      const message = extractApiError(error, "自动保存失败");
-      frontendLogger.error(spec.logScope, `自动保存失败: ${spec.idOf(draft)}`, error);
-      if (detached) {
-        // 换编辑对象那一发失败意味着用户刚改的内容没落盘。这一发的序号**通常**已经被
-        // 新草稿的变更顶掉了，所以提示必须在序号判断之前发出去——否则静默等于偷偷丢掉。
-        spec.toast(false, `${spec.detachedSubject}的改动未保存：${message}`);
-        return;
-      }
-      if (mine !== seq) return;
-      autosaveState.value = "error";
-      spec.toast(false, message);
-    }
+    })();
+    await request.done;
   }
 
   async function saveNow(draft: TDraft): Promise<void> {
@@ -282,22 +303,42 @@ export function createAutosaveController<TDraft>(
     await run(draft, false);
   }
 
-  async function flush(reason: "switch" | "close"): Promise<void> {
+  async function retry(): Promise<void> {
+    const draft = spec.draft.value;
+    if (draft && displayState.value === "error") await saveNow(draft);
+  }
+
+  async function flush(reason: "switch" | "close"): Promise<boolean> {
     stopTimer();
     const draft = spec.draft.value;
-    if (!draft) return;
+    if (!draft) return true;
+    const generation = editorGeneration;
+    if (reason === "close") {
+      // 等过旧写入后，防抖回调可能已经接着写下一笔。全部确认后才允许离开。
+      let saving = writes.get(spec.idOf(draft).trim());
+      while (saving) {
+        await saving.done;
+        if (spec.draft.value !== draft || generation !== editorGeneration) return true;
+        stopTimer();
+        saving = writes.get(spec.idOf(draft).trim());
+      }
+    }
     // 判据不只看 `pendingChanges`：深度 watcher 是异步批处理的，"改字段"与"换对象"落在
     // 同一 tick 时它还来不及置位（程序化写入后立刻切走就会踩到）。载荷指纹与磁盘那份比对
     // 是**当下**的事实，不依赖 watcher 何时跑。
-    if (!pendingChanges && spec.fingerprintOf(draft) === lastSavedFingerprint) return;
+    const mark = spec.fingerprintOf(draft);
+    if (!pendingChanges && mark !== null && mark === expectedFingerprint(draft)) return true;
     pendingChanges = false;
     const blocked = spec.blockReasonOf(draft);
     if (blocked !== null) {
       // 闸口拦住了自动保存：关掉编辑器前明说，否则"退出即生效"在缺口态下变成静默丢弃
       if (reason === "close") spec.toast(false, blocked);
-      return;
+      return false;
     }
     await run(draft, reason === "switch");
+    const latestMark = spec.fingerprintOf(draft);
+    return reason === "switch" || spec.draft.value !== draft
+      || (latestMark !== null && latestMark === lastSavedFingerprint.value);
   }
 
   /**
@@ -319,7 +360,7 @@ export function createAutosaveController<TDraft>(
         pendingChanges = false;
         return;
       }
-      if (spec.fingerprintOf(draft) === lastSavedFingerprint) {
+      if (spec.fingerprintOf(draft) === expectedFingerprint(draft)) {
         pendingChanges = false;
         return;
       }
@@ -336,9 +377,12 @@ export function createAutosaveController<TDraft>(
 
   return {
     autosaveState,
+    displayState,
+    hasUnsavedChanges,
     markBaseline,
     markUnsaved,
     saveNow,
+    retry,
     flush,
     clear,
   };

@@ -12,7 +12,7 @@
  *    供空态统计与测试断言；
  * 2. `applySettingsSearch`：把结果落到 DOM——无命中的分区加 .settings-search-hidden
  *    整体隐藏，命中的标准行（[data-settings-row]）与槽位（[data-settings-unit]）
- *    加 .settings-search-hit 高亮；每次调用先清掉上一轮标记，幂等。
+ *    加 .settings-search-hit 高亮；仅面板标题或关键词命中时，标记面板以供定位。
  */
 
 import type { SettingsSectionDef, SettingsPanelEntry } from "@/views/settings/schema";
@@ -28,22 +28,28 @@ export interface SettingsSearchResult {
   hiddenSectionIds: ReadonlySet<string>;
   /** 命中的行/槽位单元 id 集合（DOM 侧按 data-settings-row / data-settings-unit 挂高亮类） */
   hitUnitIds: ReadonlySet<string>;
+  /** 命中了面板文本且没有更具体的行匹配时，使用面板 id 定位。 */
+  hitPanelIds: ReadonlySet<string>;
 }
 
-export const SETTINGS_SEARCH_HIDDEN_CLASS = "settings-search-hidden";
 export const SETTINGS_SEARCH_HIT_CLASS = "settings-search-hit";
+export const SETTINGS_SEARCH_PANEL_HIT_CLASS = "settings-search-panel-hit";
 
-const SECTION_ELEMENT_PREFIX = "settings-section-";
 const ROW_DATA_ATTR = "data-settings-row";
 const UNIT_DATA_ATTR = "data-settings-unit";
+const PANEL_DATA_ATTR = "data-settings-panel-heading";
 
 /** 归一化：全角空格折半角、去首尾空白、小写（中文原样保留）。 */
 export function normalizeSettingsQuery(raw: string): string {
   return raw.replace(/\u3000/g, " ").trim().toLowerCase();
 }
 
-function matchesQuery(query: string, text: string | null | undefined): boolean {
-  return text != null && normalizeSettingsQuery(text).includes(query);
+function matchesQuery(terms: readonly string[], text: string, scope = ""): boolean {
+  const own = normalizeSettingsQuery(text);
+  if (terms.every((term) => own.includes(term))) return true;
+  // 上级标题只提供范围。组合查询至少要有一个词由当前行或面板自己匹配。
+  return terms.some((term) => own.includes(term) && !scope.includes(term))
+    && terms.every((term) => own.includes(term) || scope.includes(term));
 }
 
 /** 收集一个面板条目的搜索单元文本：标准行 = label+hint+help+keywords+绑定路径；槽位 = 声明的 text */
@@ -73,25 +79,33 @@ export function searchSettings(
       matchedRows: 0,
       hiddenSectionIds: new Set(),
       hitUnitIds: new Set(),
+      hitPanelIds: new Set(),
     };
   }
+  const terms = query.split(/\s+/u);
 
   const hiddenSectionIds = new Set<string>();
   const hitUnitIds = new Set<string>();
+  const hitPanelIds = new Set<string>();
   let matchedSections = 0;
   let matchedRows = 0;
 
   for (const section of sections) {
     // 分区标题本身可命中（如搜「网络检测」）：该分区保留，但不做行级高亮
-    const sectionTitleHit = matchesQuery(query, section.label);
+    const sectionScope = normalizeSettingsQuery(`${section.label} ${section.id}`);
+    const sectionTitleHit = matchesQuery(terms, sectionScope);
     const hits: string[] = [];
     let sectionHit = sectionTitleHit;
     for (const panel of section.panels) {
-      // 面板标题与关键词命中只保证分区保留；条目仍继续扫描，命中的行/槽位照常高亮
       const panelText = [panel.title, panel.keywords].filter(Boolean).join(" ");
-      if (matchesQuery(query, panelText)) sectionHit = true;
+      const entryScope = `${sectionScope} ${normalizeSettingsQuery(panel.title)}`;
+      const hitCountBeforePanel = hits.length;
       for (const entry of panel.entries ?? []) {
-        if (matchesQuery(query, entryText(entry))) hits.push(entry.id);
+        if (matchesQuery(terms, entryText(entry), entryScope)) hits.push(entry.id);
+      }
+      if (matchesQuery(terms, panelText, sectionScope)) {
+        sectionHit = true;
+        if (hits.length === hitCountBeforePanel) hitPanelIds.add(panel.id);
       }
     }
     if (sectionHit || hits.length > 0) {
@@ -103,7 +117,7 @@ export function searchSettings(
     }
   }
 
-  return { totalSections, matchedSections, matchedRows, hiddenSectionIds, hitUnitIds };
+  return { totalSections, matchedSections, matchedRows, hiddenSectionIds, hitUnitIds, hitPanelIds };
 }
 
 /**
@@ -115,18 +129,16 @@ export function applySettingsSearch(
   result: SettingsSearchResult,
 ): void {
   if (!root) return;
-  const sections = Array.from(root.querySelectorAll<HTMLElement>("[id^='settings-section-']"));
-  for (const section of sections) {
-    const isHidden = result.hiddenSectionIds.has(section.id.slice(SECTION_ELEMENT_PREFIX.length));
-    section.classList.toggle(SETTINGS_SEARCH_HIDDEN_CLASS, isHidden);
-    for (const hit of section.querySelectorAll("." + SETTINGS_SEARCH_HIT_CLASS)) {
-      hit.classList.remove(SETTINGS_SEARCH_HIT_CLASS);
-    }
+  for (const hit of root.querySelectorAll(`.${SETTINGS_SEARCH_HIT_CLASS}, .${SETTINGS_SEARCH_PANEL_HIT_CLASS}`)) {
+    hit.classList.remove(SETTINGS_SEARCH_HIT_CLASS, SETTINGS_SEARCH_PANEL_HIT_CLASS);
   }
   // 命中单元全部现查一遍（分区可能不在 root 直下，scoped 查询跨 chromeless 槽位）
   for (const id of result.hitUnitIds) {
     for (const el of root.querySelectorAll<HTMLElement>(`[${ROW_DATA_ATTR}="${id}"], [${UNIT_DATA_ATTR}="${id}"]`)) {
       el.classList.add(SETTINGS_SEARCH_HIT_CLASS);
     }
+  }
+  for (const id of result.hitPanelIds) {
+    root.querySelector(`[${PANEL_DATA_ATTR}="${id}"]`)?.classList.add(SETTINGS_SEARCH_PANEL_HIT_CLASS);
   }
 }

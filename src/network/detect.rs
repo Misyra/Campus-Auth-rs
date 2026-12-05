@@ -64,6 +64,61 @@ pub trait NetworkDetect: Send + Sync {
 
     /// 获取当前连接的 WiFi SSID（无 WiFi 接口时返回 None）
     async fn current_ssid(&self) -> Result<Option<String>, NetworkError>;
+
+    /// 读取 Wi-Fi 名称。由用户明确请求时，支持的系统可以发起授权。
+    async fn probe_wifi(&self, _request_access: bool) -> Result<WifiProbe, NetworkError> {
+        Ok(WifiProbe {
+            ssid: self.current_ssid().await?,
+            location_access: None,
+        })
+    }
+}
+
+/// 当前 Wi-Fi 名称及影响读取的定位授权状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiProbe {
+    /// 当前连接的 Wi-Fi 名称。
+    pub ssid: Option<String>,
+    /// macOS 尚未获准读取 Wi-Fi 名称时的授权状态。
+    pub location_access: Option<WifiLocationAccess>,
+}
+
+/// macOS Wi-Fi 名称读取所需的定位授权状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiLocationAccess {
+    /// 应用尚未获得授权，可以主动发起请求。
+    Required,
+    /// 已发起授权请求，等待用户处理系统弹窗。
+    Requested,
+    /// 系统未授权或禁用了定位服务。
+    Denied,
+}
+
+/// 独立探测方案匹配所需的网关和 Wi-Fi 名称。一项失败时保留另一项结果。
+pub async fn detect_profile_network(
+    detector: &dyn NetworkDetect,
+    request_wifi_access: bool,
+) -> Result<(Vec<Ipv4Addr>, WifiProbe), NetworkError> {
+    let (gateways, wifi) = tokio::join!(
+        detector.default_gateways(),
+        detector.probe_wifi(request_wifi_access)
+    );
+    match (gateways, wifi) {
+        (Ok(gateways), Ok(wifi)) => Ok((gateways, wifi)),
+        (Err(error), Ok(wifi)) => {
+            tracing::debug!(%error, "方案匹配未能读取网关");
+            Ok((Vec::new(), wifi))
+        }
+        (Ok(gateways), Err(error)) => {
+            tracing::debug!(%error, "方案匹配未能读取 Wi-Fi 名称");
+            Ok((gateways, WifiProbe::default()))
+        }
+        (Err(error), Err(ssid_error)) => {
+            tracing::debug!(%ssid_error, "方案匹配未能读取 Wi-Fi 名称");
+            Err(error)
+        }
+    }
 }
 
 /// 单个网络接口信息
@@ -571,58 +626,85 @@ impl NetworkDetect for MacosDetect {
     }
 
     async fn current_ssid(&self) -> Result<Option<String>, NetworkError> {
-        // 先获取 WiFi 设备名（通常为 en0 或 en1）
-        let hw_out = match run_command("networksetup", &["-listallhardwareports"]).await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::debug!(
-                    command = "networksetup -listallhardwareports",
-                    error = %e,
-                    "查询 WiFi 硬件端口的命令执行失败，视为无 WiFi"
-                );
-                return Ok(None);
-            }
-        };
-        let mut wifi_device: Option<String> = None;
-        let mut lines = hw_out.lines().peekable();
-        while let Some(line) = lines.next() {
-            if line.contains("Hardware Port:") && line.to_ascii_lowercase().contains("wi-fi") {
-                // 下一行是 Device: enX
-                if let Some(dev_line) = lines.next()
-                    && let Some(rest) = dev_line.strip_prefix("Device:")
-                {
-                    wifi_device = Some(rest.trim().to_string());
-                    break;
-                }
-            }
+        Ok(self.probe_wifi(false).await?.ssid)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn probe_wifi(&self, request_access: bool) -> Result<WifiProbe, NetworkError> {
+        let result = super::macos_wifi::probe(request_access).await;
+        if result.ssid.is_some() || result.location_access.is_some() {
+            return Ok(result);
         }
-        let device = match wifi_device {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-        // 获取当前 WiFi 网络
-        match run_command("networksetup", &["-getairportnetwork", &device]).await {
-            Ok(out) => {
-                // 输出格式: "Current Wi-Fi Network: MyWiFi" 或 "You are not associated with an AirPort network."
-                if let Some(rest) = out.strip_prefix("Current Wi-Fi Network:") {
-                    let ssid = rest.trim();
-                    if !ssid.is_empty() {
-                        return Ok(Some(ssid.to_string()));
-                    }
-                }
-                Ok(None)
-            }
-            Err(e) => {
-                tracing::debug!(
-                    command = "networksetup -getairportnetwork",
-                    device = %device,
-                    error = %e,
-                    "查询当前 WiFi 网络的命令执行失败，视为无 WiFi"
-                );
-                Ok(None)
+        Ok(WifiProbe {
+            ssid: legacy_macos_ssid().await?,
+            location_access: None,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn probe_wifi(&self, _request_access: bool) -> Result<WifiProbe, NetworkError> {
+        Ok(WifiProbe::default())
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn legacy_macos_ssid() -> Result<Option<String>, NetworkError> {
+    // 先获取 WiFi 设备名（通常为 en0 或 en1）
+    let hw_out = match run_command("networksetup", &["-listallhardwareports"]).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::debug!(
+                command = "networksetup -listallhardwareports",
+                error = %e,
+                "查询 WiFi 硬件端口的命令执行失败，视为无 WiFi"
+            );
+            return Ok(None);
+        }
+    };
+    let mut wifi_device: Option<String> = None;
+    let mut lines = hw_out.lines().peekable();
+    while let Some(line) = lines.next() {
+        if matches!(
+            line.trim(),
+            "Hardware Port: Wi-Fi" | "Hardware Port: AirPort"
+        ) {
+            // 下一行是 Device: enX
+            if let Some(dev_line) = lines.next()
+                && let Some(rest) = dev_line.trim().strip_prefix("Device:")
+            {
+                wifi_device = Some(rest.trim().to_string());
+                break;
             }
         }
     }
+    let device = match wifi_device {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    // 获取当前 WiFi 网络
+    match run_command("networksetup", &["-getairportnetwork", &device]).await {
+        Ok(out) => Ok(parse_macos_wifi_ssid(&out)),
+        Err(e) => {
+            tracing::debug!(
+                command = "networksetup -getairportnetwork",
+                device = %device,
+                error = %e,
+                "查询当前 WiFi 网络的命令执行失败，视为无 WiFi"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// 读取 macOS 系统命令返回的真实 Wi-Fi 名称，过滤权限遮盖值。
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_wifi_ssid(output: &str) -> Option<String> {
+    let ssid = output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("Current Wi-Fi Network:")
+            .map(str::trim)
+    })?;
+    (!ssid.is_empty() && ssid != "<redacted>" && ssid != "<hidden>").then(|| ssid.to_owned())
 }
 
 /// 解析 `inet ` 行提取出的 IP 段为非环回 IPv4：解析失败或为 127.0.0.1 时返回 None，
@@ -925,7 +1007,7 @@ pub(crate) struct CachingDetector {
     inner: std::sync::Arc<dyn NetworkDetect>,
     interfaces: DetectCacheSlot<Vec<InterfaceInfo>>,
     gateways: DetectCacheSlot<Vec<Ipv4Addr>>,
-    ssid: DetectCacheSlot<Option<String>>,
+    wifi: DetectCacheSlot<WifiProbe>,
 }
 
 impl CachingDetector {
@@ -934,7 +1016,7 @@ impl CachingDetector {
             inner,
             interfaces: std::sync::Mutex::new(None),
             gateways: std::sync::Mutex::new(None),
-            ssid: std::sync::Mutex::new(None),
+            wifi: std::sync::Mutex::new(None),
         }
     }
 
@@ -999,16 +1081,23 @@ impl NetworkDetect for CachingDetector {
     }
 
     async fn current_ssid(&self) -> Result<Option<String>, NetworkError> {
-        if let Some(cached) = Self::fresh(&self.ssid) {
+        Ok(self.probe_wifi(false).await?.ssid)
+    }
+
+    async fn probe_wifi(&self, request_access: bool) -> Result<WifiProbe, NetworkError> {
+        if request_access {
+            return self.inner.probe_wifi(true).await;
+        }
+        if let Some(cached) = Self::fresh(&self.wifi) {
             return cached.map_err(NetworkError::CachedFailure);
         }
-        match self.inner.current_ssid().await {
+        match self.inner.probe_wifi(false).await {
             Ok(value) => {
-                Self::store(&self.ssid, Ok(value.clone()));
+                Self::store(&self.wifi, Ok(value.clone()));
                 Ok(value)
             }
             Err(error) => {
-                Self::store(&self.ssid, Err(error.to_string()));
+                Self::store(&self.wifi, Err(error.to_string()));
                 Err(error)
             }
         }

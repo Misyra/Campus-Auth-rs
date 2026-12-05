@@ -754,7 +754,12 @@ impl LoginSession {
         // 构造一个 NetworkError 的 structured 以复用下方 Retry 分支
         let retry_structured = StructuredResult {
             outcome: Outcome::NetworkError,
-            message: "网络验证未通过".into(),
+            message: if self.params.plan.is_persistent_auto_login() {
+                "网络验证未通过，请打开浏览器重新登录，必要时重录登录点击"
+            } else {
+                "网络验证未通过"
+            }
+            .into(),
             data: structured.data.clone(),
             screenshot_url: structured.screenshot_url.clone(),
             duration_ms: structured.duration_ms,
@@ -888,7 +893,7 @@ impl LoginSession {
         if matches!(self.params.plan, LoginAttemptPlan::BrowserPersistent(_))
             && outcome == Outcome::AssertionFailed
         {
-            "；持久会话疑似失效，请重新打开浏览器配置"
+            "；持久登录未完成，请打开浏览器重新登录，必要时重录登录点击"
         } else {
             ""
         }
@@ -3111,7 +3116,7 @@ mod tests {
         assert!(
             result
                 .message
-                .contains("持久会话疑似失效，请重新打开浏览器配置"),
+                .contains("持久登录未完成，请打开浏览器重新登录，必要时重录登录点击"),
             "终态失败应追加失效提示: {}",
             result.message
         );

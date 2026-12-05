@@ -16,21 +16,26 @@ import AppDropdownMenu from "@/components/common/AppDropdownMenu.vue";
 import AppDropdownMenuItem from "@/components/common/AppDropdownMenuItem.vue";
 import IconApp from "@/components/common/IconApp.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import ListLoadError from "@/components/common/ListLoadError.vue";
+import TaskOrderCell from "./TaskOrderCell.vue";
+import TaskListSearch from "./TaskListSearch.vue";
 import FieldHelp from "@/components/common/FieldHelp.vue";
 import ToggleSwitch from "@/components/common/ToggleSwitch.vue";
 import CustomSelect from "@/components/common/CustomSelect.vue";
 import type { SelectOption } from "@/components/common/CustomSelect.vue";
 import Modal from "@/components/common/Modal.vue";
-import { computed, onBeforeUnmount, onMounted, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useScheduledTasks } from "@/composables/useScheduledTasks";
 import { useTaskDirectory } from "@/composables/useTaskDirectory";
 import { useTaskEditorQuery } from "@/composables/useTaskEditorQuery";
-import { autosaveLabel } from "@/utils/autosave";
+import { useDragSort } from "@/utils/drag";
+import TaskSaveStatus from "./TaskSaveStatus.vue";
 import { switchDraftTargetKind, switchDraftTrigger, scheduledTriggerLabel } from "@/utils/scheduledDraft";
 import { formatMtime, formatScheduleTime, formatTimestamp } from "@/utils/formatters";
 import type { ScheduledTask } from "@/api/types";
 
 const st = useScheduledTasks();
+const searchQuery = ref("");
 // 目标候选池与「目标是否已不存在」都从任务目录取（与另外三个面板同一份混合列表）
 const { browserTasks, scripts } = useTaskDirectory();
 
@@ -39,29 +44,19 @@ const currentId = computed(() => st.scheduledTaskDraft.value?.id ?? "");
 const draft = computed(() => st.scheduledTaskDraft.value);
 const isEditing = computed(() => !!draft.value);
 
-const { resolve, openIfNeeded, syncQuery, clearQuery } = useTaskEditorQuery({
+const { resolve, syncQuery: openEditor, returnToList, startNew } = useTaskEditorQuery({
   exists: (id) => st.scheduledTasks.value.some((t) => t.id === id),
-  open: (id) => st.showScheduledTaskEditor(id),
+  open: st.showScheduledTaskEditor,
+  close: st.closeScheduledTaskEditor,
+  discard: st.clearScheduledDraft,
+  hasDraft: () => isEditing.value,
   currentId: () => currentId.value,
   // 定时任务有自己的列表（GET /api/scheduler/jobs）：未拉完时不能判定"任务不存在"
-  ready: () => st.scheduledLoaded.value,
+  ready: () => st.scheduledLoaded.value && !st.scheduledLoading.value && !st.scheduledLoadFailed.value,
 });
 
-function openEditor(taskId: string): void {
-  syncQuery(taskId);
-  openIfNeeded(taskId);
-}
-
-/** 返回列表：先撤 query（浏览器返回即列表），再关编辑器（在途改动补一发保存） */
-async function closeEditor(): Promise<void> {
-  clearQuery();
-  await st.closeScheduledTaskEditor();
-}
-
-/** 新建：草稿不落盘，名称与目标补齐后由第一次自动保存创建（中途放弃不留垃圾任务） */
 function onNewScheduledTask(): void {
-  clearQuery();
-  st.createScheduledDraft();
+  void startNew(st.createScheduledDraft);
 }
 
 /**
@@ -70,15 +65,11 @@ function onNewScheduledTask(): void {
  */
 watch(st.isNewScheduledDraft, (isNew) => {
   const id = currentId.value;
-  if (!isNew && id) syncQuery(id);
+  if (!isNew && id) openEditor(id);
 });
 
 // ===== 编辑态派生 =====
 
-/** 自动保存状态字（缺口优先，见 utils/autosave；新建未落盘时也不能说"改动自动保存"） */
-const autosaveText = computed(() =>
-  autosaveLabel(st.autosaveState.value, st.draftGapsNow.value, st.isNewScheduledDraft.value),
-);
 
 /** 未落盘的草稿不可运行 / 不可查看历史（磁盘上还没有这个任务） */
 const canRun = computed(() => !st.isNewScheduledDraft.value && !!currentId.value);
@@ -157,6 +148,18 @@ function targetLabel(task: ScheduledTask): string {
   return pool.find((t) => t.id === task.target_id)?.name || task.target_id || "（未选择）";
 }
 
+const visibleTasks = computed(() => {
+  const query = searchQuery.value.trim().toLocaleLowerCase();
+  return query
+    ? st.scheduledTasks.value.filter((task) =>
+      [task.name, task.id, task.description, targetLabel(task)].some((field) =>
+        field?.toLocaleLowerCase().includes(query),
+      ),
+    )
+    : st.scheduledTasks.value;
+});
+const drag = useDragSort(st.scheduledTasks, st.saveScheduledOrder, visibleTasks);
+
 /**
  * 目标是否已不存在（任务被删/改了 id）。
  *
@@ -205,16 +208,32 @@ onMounted(async () => {
         定时任务
         <FieldHelp :text="NOTICE_HELP" wide />
       </h2>
-      <button type="button" class="btn btn-sm btn-primary" @click="onNewScheduledTask">
-        <IconApp name="plus" class="icon-sm" />
-        新建定时任务
-      </button>
+      <div v-if="st.scheduledLoaded.value" class="tsk-toolbar-actions">
+        <TaskListSearch v-model="searchQuery" label="搜索定时任务" placeholder="搜索名称 / ID / 目标" />
+        <button
+          v-if="st.scheduledTasks.value.length"
+          type="button"
+          class="btn btn-sm btn-primary"
+          @click="onNewScheduledTask"
+        >
+          <IconApp name="plus" class="icon-sm" />
+          新建定时任务
+        </button>
+      </div>
     </div>
 
-    <div class="card tsk-table-card">
+    <ListLoadError
+      v-if="st.scheduledLoadFailed.value"
+      title="定时任务加载失败"
+      :cached="st.scheduledLoaded.value"
+      :loading="st.scheduledLoading.value"
+      @retry="st.loadScheduledTasks(true)"
+    />
+    <div v-if="st.scheduledLoaded.value || !st.scheduledLoadFailed.value" class="card tsk-table-card">
       <table class="tsk-table">
-        <colgroup>
-          <col class="sch-col-name" />
+        <colgroup v-if="st.scheduledTasks.value.length">
+          <col class="tsk-col-drag" />
+          <col class="tsk-col-name" />
           <col class="sch-col-type" />
           <col class="sch-col-trigger" />
           <col class="sch-col-target" />
@@ -223,8 +242,9 @@ onMounted(async () => {
           <col class="sch-col-enabled" />
           <col class="tsk-col-actions" />
         </colgroup>
-        <thead>
+        <thead v-if="st.scheduledTasks.value.length">
           <tr>
+            <th scope="col" class="tsk-drag-cell"><span class="sr-only">排序</span></th>
             <th scope="col">名称</th>
             <th scope="col" class="sch-cell-type">类型</th>
             <th scope="col" class="sch-cell-trigger">触发</th>
@@ -236,13 +256,13 @@ onMounted(async () => {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="st.scheduledLoading.value && !st.scheduledLoaded.value">
-            <td colspan="8">
+          <tr v-if="!st.scheduledLoaded.value">
+            <td colspan="9">
               <div class="loading-state"><div class="spinner"></div><p>正在加载定时任务…</p></div>
             </td>
           </tr>
           <tr v-else-if="!st.scheduledTasks.value.length">
-            <td colspan="8">
+            <td colspan="9">
               <EmptyState icon="calendar" :stroke-width="1.5" title="暂无定时任务" description="让「浏览器任务」或「脚本」在每天固定时间、或程序启动后自动跑一次">
                 <template #actions>
                   <button type="button" class="btn btn-sm btn-primary" @click="onNewScheduledTask">
@@ -252,15 +272,29 @@ onMounted(async () => {
               </EmptyState>
             </td>
           </tr>
+          <tr v-else-if="!visibleTasks.length">
+            <td colspan="9">
+              <EmptyState icon="search" :stroke-width="1.5" :title="`没有匹配「${searchQuery}」的定时任务`" />
+            </td>
+          </tr>
           <tr
-            v-for="task in st.scheduledTasks.value"
+            v-for="task in visibleTasks"
             :key="task.id"
             :class="{ 'is-off': !task.enabled }"
+            v-bind="drag.rowBindings(task.id)"
             @click="openEditor(task.id)"
           >
+            <TaskOrderCell
+              :name="task.name || task.id"
+              :position="drag.indexOf(task.id)"
+              :count="visibleTasks.length"
+              :saving="drag.saving.value"
+              :move="(delta) => drag.moveBy(task.id, delta)"
+            />
             <td>
-              <span class="tsk-name">{{ task.name || task.id }}</span>
-              <span v-if="task.description" class="tsk-name-sub">{{ task.description }}</span>
+              <span class="tsk-name" :title="task.name || task.id">{{ task.name || task.id }}</span>
+              <span class="tsk-name-sub sch-trigger-narrow">{{ scheduledTriggerLabel(task) }}</span>
+              <span v-if="task.description" class="tsk-name-sub sch-description">{{ task.description }}</span>
             </td>
             <td class="sch-cell-type">
               <span class="badge badge--sm" :class="'badge-' + task.task_type">{{ st.formatTaskType(task.task_type) }}</span>
@@ -296,7 +330,7 @@ onMounted(async () => {
             <td class="tsk-actions" @click.stop>
               <button
                 type="button"
-                class="btn btn-sm btn-icon-only"
+                class="btn btn-sm btn-icon-only tsk-row-shortcut"
                 :title="st.runningIds.has(task.id) ? '运行中…' : `立即运行：${task.name || task.id}`"
                 :aria-label="st.runningIds.has(task.id) ? '运行中…' : `立即运行：${task.name || task.id}`"
                 :disabled="st.runningIds.has(task.id)"
@@ -332,8 +366,9 @@ onMounted(async () => {
       </table>
       <div v-if="st.scheduledTasks.value.length" class="tsk-foot">
         <span>共 {{ st.scheduledTasks.value.length }} 个定时任务</span>
+        <span v-if="searchQuery.trim()">· {{ visibleTasks.length }} 个匹配</span>
         <span class="tsk-spacer"></span>
-        <span>点行进入编辑 · 开关控制启用</span>
+        <span class="tsk-foot-hint">点行进入编辑 · 改动自动保存</span>
       </div>
     </div>
   </div>
@@ -341,7 +376,7 @@ onMounted(async () => {
   <!-- ==================== 编辑态（二级页） ==================== -->
   <div v-else-if="draft" class="tsk-editor-page">
     <div class="tsk-crumb">
-      <button type="button" class="tsk-crumb-back" @click="closeEditor">
+      <button type="button" class="tsk-crumb-back" @click="returnToList">
         <IconApp name="chevron-down" class="icon-sm tsk-crumb-icon" />
         返回定时任务
       </button>
@@ -351,7 +386,7 @@ onMounted(async () => {
 
     <div class="tsk-editor-head">
       <h2 class="tsk-editor-title">{{ draft.name || '新建定时任务' }}</h2>
-      <span :class="autosaveText.cls">{{ autosaveText.text }}</span>
+      <TaskSaveStatus :state="st.autosaveDisplayState.value" :gaps="st.draftGapsNow.value" :is-new="st.isNewScheduledDraft.value" @retry="st.retrySave" />
       <span class="tsk-spacer"></span>
       <button
         v-if="canRun"

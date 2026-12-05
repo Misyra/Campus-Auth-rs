@@ -54,15 +54,15 @@ export function buildCommandItems(): PaletteCommand[] {
   const { appearance } = useAppearance();
   const { openDialog } = useUpdateDialog();
   const { showRepoImport } = useRepoImport();
-  const { requestScroll } = useSettingsNavigation();
+  const { requestSection } = useSettingsNavigation();
 
   const navigate = (name: string): (() => void) => () => {
     void router.push({ name });
   };
-  // 设置分区与设置页 tab 同口径：已在设置页时仅滚动定位，否则带锚点进入
+  // 设置分区与设置页 tab 同口径：已在设置页时发起分区切换，否则带分区标识进入
   // （分区清单与图标/说明取自 views/settings/schema.ts 单一事实源，OpenWrt 裁剪随其生效）
   const gotoSettingsSection = (sectionId: string): (() => void) => () => {
-    if (router.currentRoute.value.name === "settings") requestScroll(sectionId);
+    if (router.currentRoute.value.name === "settings") requestSection(sectionId);
     else void router.push({ path: "/settings", hash: `#${sectionId}` });
   };
   const taskCommands = TASK_NAV_CHILDREN.map((child) => ({

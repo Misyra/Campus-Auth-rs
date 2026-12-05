@@ -39,69 +39,163 @@
   color: var(--text-primary);
 }
 
-/* ===== 推送通道卡片 ===== */
-.notif-channel-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: var(--space-md);
+.notif-event-chips + p.notif-event-note {
+  margin-top: var(--space-sm);
+  font-size: var(--text-sm);
+}
+
+/* ===== 推送通道 ===== */
+.notif-panel-heading {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.notif-panel-heading:has(.custom-select.open) {
+  position: relative;
+  z-index: var(--z-dropdown);
+}
+
+.notif-panel-heading h2 {
+  white-space: nowrap;
+}
+
+.notif-channel-count {
+  margin-inline-start: 4px;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.notif-add-row {
+  display: flex;
+  flex: 0 1 232px;
+  align-items: center;
   gap: var(--space-sm);
-  margin-top: var(--space-md);
+  min-width: 0;
+}
+
+.notif-add-row .custom-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.notif-channel-lead {
+  margin: 0 2px var(--space-md);
+  line-height: 1.55;
+}
+
+.notif-channel-list,
+.notif-channel-card,
+.notif-channel-body {
+  display: grid;
+  gap: var(--space-md);
+}
+
+.notif-channel-card {
+  padding: var(--space-md);
 }
 
 .notif-channel-header {
   display: flex;
+  justify-content: space-between;
   align-items: center;
-  gap: var(--space-sm);
   flex-wrap: wrap;
+  gap: var(--space-md-sm);
 }
 
-.notif-channel-header .custom-select {
-  width: auto;
-  min-width: 130px;
+.notif-channel-fields {
+  display: grid;
+  grid-template-columns: minmax(104px, 136px) minmax(0, 1fr);
+  gap: var(--space-sm);
+  flex: 1 1 268px;
+  min-width: 0;
 }
 
-.notif-channel-name {
-  flex: 1;
-  min-width: 140px;
+.notif-channel-fields .form-group input {
+  height: 100%;
+}
+
+.notif-channel-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.notif-channel-switch {
+  gap: var(--space-sm);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
 }
 
 .notif-channel-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-sm);
   border-top: 1px solid var(--border);
-  padding-top: var(--space-sm);
+  padding-top: var(--space-md);
 }
 
-/* 通道字段两列网格：左标签右控件；--full 变体让单控件占满整行（模板 textarea） */
 .notif-field-grid {
   display: grid;
-  grid-template-columns: 110px minmax(0, 1fr);
-  gap: var(--space-sm);
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: var(--space-md-sm) var(--space-md);
   align-items: center;
 }
 
-.notif-field-grid--full {
-  grid-template-columns: 110px minmax(0, 1fr);
-}
-
 .notif-field-grid label {
-  font-size: 0.875rem;
-  color: var(--text-secondary);
+  margin: 0;
 }
 
-.notif-field-grid input,
-.notif-field-grid textarea {
-  width: 100%;
+.settings-form .notif-field-grid input[type="number"] {
+  max-width: 128px;
+}
+
+.notif-headers {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.notif-headers-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.notif-headers-toolbar h3 {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  font-weight: 500;
 }
 
 .notif-header-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) auto;
   gap: var(--space-sm);
   align-items: center;
+}
+
+.notif-template textarea {
+  min-height: 112px;
+}
+
+.notif-template-variables {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.notif-template-variables code {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-glass);
+  font-family: var(--font-mono);
 }
 
 /* ===== 测试发送结果三分支 ===== */
@@ -118,24 +212,21 @@
   overflow-wrap: anywhere;
 }
 
-/* ===== 添加通道行 ===== */
-.notif-add-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-sm);
-  margin-top: var(--space-md);
-}
-
-.notif-add-row .custom-select {
-  width: 220px;
-}
-
-/* 窄屏：字段网格与请求头行退化为单列，按阅读顺序排列 */
 @media (max-width: 640px) {
   .notif-field-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-xs);
   }
+
+  .notif-field-grid label:not(:first-child) {
+    margin-top: var(--space-sm);
+  }
+
   .notif-header-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .notif-header-row input:first-child {
+    grid-column: 1 / -1;
   }
 }

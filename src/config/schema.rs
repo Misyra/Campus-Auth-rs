@@ -48,6 +48,8 @@ impl Default for SettingsData {
 pub struct GlobalConfig {
     /// 浏览器启动参数
     pub browser: BrowserSettings,
+    /// 所有浏览器登录共用的持久会话。
+    pub persistent_browser_session: PersistentBrowserSession,
     /// 网络探测目标与参数
     pub monitor: MonitorSettings,
     /// 暂停时段配置
@@ -1038,6 +1040,25 @@ pub struct RecordedAction {
     pub frame: Option<String>,
 }
 
+/// 所有方案共用的持久浏览器开关和录制。
+#[derive(Deserialize, Serialize, Clone, Default, JsonSchema)]
+#[serde(default)]
+pub struct PersistentBrowserSession {
+    /// 是否使用持久浏览器通道执行浏览器登录。
+    pub enabled: bool,
+    /// 完成配置会话时落盘的录制动作。
+    pub recorded_actions: Vec<RecordedAction>,
+}
+
+impl std::fmt::Debug for PersistentBrowserSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentBrowserSession")
+            .field("enabled", &self.enabled)
+            .field("recorded_count", &self.recorded_actions.len())
+            .finish()
+    }
+}
+
 /// 单个 Profile 文件内容（`config/profiles/{id}.json`）
 ///
 /// 凭证类字段（如 [`ProfileData::password`]）在磁盘上以 `ENC:` 前缀的密文存储，
@@ -1076,18 +1097,6 @@ pub struct ProfileData {
     /// 与 `active_http_task` 同一口径：脚本渠道**没有**内置兜底任务（登录逻辑只能
     /// 由用户写），故空值不是"用默认"，而是"脚本登录不可用"，保存与登录两侧都会拦。
     pub active_script_task: String,
-    /// 是否启用持久浏览器会话（门户「记住密码」模式）
-    ///
-    /// 启用后浏览器渠道的登录走「无头持久上下文打开门户页 + 回放
-    /// [`ProfileData::recorded_actions`] + 网络验证兜底」；会话数据持久在
-    /// `<base>/browser_profiles/<id>/`（见 `utils::paths::browser_profile_dir`）。
-    /// 字段在结构体末尾追加：serde 按声明序序列化，追加不打乱既有键序。
-    pub persistent_session_enabled: bool,
-    /// 持久会话录制动作（配置会话 `profile_session_stop` 取回，按 `ts` 升序）
-    ///
-    /// 由「配置会话」编排写入（Worker 返回什么存什么，上不封顶条数由 Worker 侧
-    /// 截断并给 `truncated` 标记），不是用户在界面上手编的字段。
-    pub recorded_actions: Vec<RecordedAction>,
 }
 
 impl Default for ProfileData {
@@ -1107,8 +1116,6 @@ impl Default for ProfileData {
             login_channel: LoginChannel::default(),
             active_http_task: String::new(),
             active_script_task: String::new(),
-            persistent_session_enabled: false,
-            recorded_actions: Vec::new(),
         }
     }
 }
@@ -1199,45 +1206,21 @@ mod tests {
         assert_eq!(LoginChannel::default(), LoginChannel::Browser);
     }
 
-    /// 持久会话字段免迁移：旧方案 JSON 无新字段 → 反序列化得默认值，无需 bump
-    /// config_version；再序列化时新字段追加在末尾（serde 按声明序产出），不打乱
-    /// 既有键在磁盘文件里的先后。
+    /// 全局持久会话默认关闭，浏览器数据和录制不会随方案序列化。
     #[test]
-    fn persistent_session_fields_default_and_key_order() {
-        let legacy = serde_json::json!({
-            "network": null,
-            "id": "dorm",
-            "name": "宿舍",
-            "username": "2023xxxx",
-            "password": "",
-            "auth_url": "",
-            "trigger_url": "",
-            "isp": "telecom",
-            "gateway_ip": "",
-            "wifi_ssid": "",
-            "active_task": "",
-            "login_channel": "browser",
-            "active_http_task": "",
-            "active_script_task": "",
-        });
-        let profile: ProfileData = serde_json::from_value(legacy).unwrap();
-        assert!(!profile.persistent_session_enabled, "缺省关闭");
-        assert!(profile.recorded_actions.is_empty(), "缺省空表");
-
-        // 新字段声明在结构体末尾：磁盘序列化时既有键序保持不变（json! 的 Map 是
-        // BTreeMap 测不出顺序，这里直接对 struct 序列化文本断言相对位置）
-        let text = serde_json::to_string_pretty(&profile).unwrap();
-        let script_task_pos = text
-            .find("\"active_script_task\"")
-            .expect("既有字段不得丢失");
-        let enabled_pos = text
-            .find("\"persistent_session_enabled\"")
-            .expect("新开关应落盘");
-        let actions_pos = text.find("\"recorded_actions\"").expect("新动作表应落盘");
+    fn persistent_session_defaults_to_off_in_global_config() {
+        let settings: SettingsData = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!settings.global.persistent_browser_session.enabled);
         assert!(
-            script_task_pos < enabled_pos && enabled_pos < actions_pos,
-            "新字段必须追加在既有字段之后，避免方案文件键序漂移"
+            settings
+                .global
+                .persistent_browser_session
+                .recorded_actions
+                .is_empty()
         );
+        let value = serde_json::to_value(ProfileData::default()).unwrap();
+        assert!(value.get("persistent_session_enabled").is_none());
+        assert!(value.get("recorded_actions").is_none());
     }
 
     /// RecordedAction 与 Worker 录制契约（python_worker/config_session.py）逐字对齐：
@@ -1709,6 +1692,7 @@ mod tests {
         let global_props = &defs["GlobalConfig"]["properties"];
         for key in [
             "browser",
+            "persistent_browser_session",
             "monitor",
             "logging",
             "app",
@@ -1721,7 +1705,7 @@ mod tests {
             );
         }
 
-        // config/profiles/{id}.json 树：凭据、渠道绑定与持久会话字段齐备
+        // config/profiles/{id}.json 树：凭据与渠道绑定字段齐备
         let profile_props = &profile["properties"];
         for key in [
             "id",
@@ -1732,8 +1716,6 @@ mod tests {
             "login_channel",
             "active_http_task",
             "active_script_task",
-            "persistent_session_enabled",
-            "recorded_actions",
             "network",
         ] {
             assert!(

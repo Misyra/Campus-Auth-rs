@@ -16,6 +16,10 @@ import AppDropdownMenu from "@/components/common/AppDropdownMenu.vue";
 import AppDropdownMenuItem from "@/components/common/AppDropdownMenuItem.vue";
 import IconApp from "@/components/common/IconApp.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
+import ListLoadError from "@/components/common/ListLoadError.vue";
+import TaskOrderCell from "./TaskOrderCell.vue";
+import TaskListSearch from "./TaskListSearch.vue";
+import TaskLoginTools from "./TaskLoginTools.vue";
 import CommunityTasksEntry from "@/components/common/CommunityTasksEntry.vue";
 import FieldHelp from "@/components/common/FieldHelp.vue";
 import HttpFlowFields from "@/components/common/HttpFlowFields.vue";
@@ -27,24 +31,23 @@ import { useHttpTaskTest } from "@/composables/useHttpTaskTest";
 import { useCarrierField } from "@/composables/useCarrierField";
 import { useProfiles } from "@/composables/useProfiles";
 import { useRepoImport } from "@/composables/useRepoImport";
-import { useScripts } from "@/composables/useScripts";
-import { useTasks } from "@/composables/useTasks";
 import { useTaskEditorQuery } from "@/composables/useTaskEditorQuery";
 import { useTaskDirectory } from "@/composables/useTaskDirectory";
 import { useToast } from "@/composables/useToast";
-import { autosaveLabel } from "@/utils/autosave";
+import TaskSaveStatus from "./TaskSaveStatus.vue";
 import { useDragSort } from "@/utils/drag";
 import { HTTP_CRYPTO_BUILTINS } from "@/utils/loginChannel";
 import { httpTaskPayload } from "@/utils/httpTask";
 import { buildHttpTaskBindingIndex, buildHttpTaskRows, filterHttpTaskRows } from "@/utils/httpTaskList";
 import { formatMtime } from "@/utils/formatters";
-import { CARRIER_OPTIONS, TASK_REPO_URL } from "@/utils/constants";
+import { CARRIER_OPTIONS } from "@/utils/constants";
 
 const {
   httpTasks,
   httpTaskDraft,
   isNewDraft,
-  autosaveState,
+  autosaveDisplayState,
+  retrySave,
   draftGapsNow,
   duplicatingIds,
   exportingIds,
@@ -53,6 +56,7 @@ const {
   showHttpTaskEditor,
   createHttpTask,
   closeHttpTaskEditor,
+  clearHttpTaskDraft,
   duplicateHttpTask,
   exportHttpTask,
   importHttpTask,
@@ -63,14 +67,7 @@ const { toastOnly } = useToast();
 const { profiles } = useProfiles();
 const { running, result: testResult, runHttpTaskTest, clearTestResult } = useHttpTaskTest();
 
-// B1：拖拽排序必须互传全量——后端 order 接口整体替换三组顺序，漏传的一组会被清空
-const { tasks: browserTasks } = useTasks();
-const { scripts } = useScripts();
-const drag = useDragSort(httpTasks, { tasks: browserTasks, scripts, http: httpTasks });
-
-// 首拉在途：空列表可能只是「还没拉到」，先给加载态再判空（避免首屏闪「暂无 HTTP 登录任务」）
 const directory = useTaskDirectory();
-const listLoading = computed(() => directory.loading.value && !directory.loaded.value);
 
 /**
  * 测试凭据：任务里不含账号密码（凭据属于方案），而任务页没有方案上下文，
@@ -91,27 +88,22 @@ const uid = `http-tasks-${Math.random().toString(36).slice(2, 8)}`;
 const isEditing = computed(() => !!httpTaskDraft.value);
 const currentId = computed(() => httpTaskDraft.value?.id ?? "");
 
-const { resolve, openIfNeeded, syncQuery, clearQuery } = useTaskEditorQuery({
+const { resolve, syncQuery: openEditor, returnToList, startNew } = useTaskEditorQuery({
   exists: (id) => httpTasks.value.some((t) => t.id === id),
-  open: (id) => showHttpTaskEditor(id),
+  open: showHttpTaskEditor,
+  close: closeHttpTaskEditor,
+  discard: clearHttpTaskDraft,
+  hasDraft: () => isEditing.value,
   currentId: () => currentId.value,
 });
 
-function openEditor(taskId: string): void {
-  syncQuery(taskId);
-  openIfNeeded(taskId);
-}
-
-/** 返回列表：先撤 query，再关编辑器（在途改动补一发保存） */
-async function closeEditor(): Promise<void> {
-  clearQuery();
-  await closeHttpTaskEditor();
-}
-
-/** 新建：只在内存里起一份草稿（**不落盘**），首次真实改动才由自动保存创建文件 */
 function onNewTask(): void {
-  clearQuery();
-  createHttpTask();
+  void startNew(createHttpTask);
+}
+
+async function copyTask(id: string): Promise<void> {
+  const copiedId = await duplicateHttpTask(id);
+  if (copiedId) openEditor(copiedId);
 }
 
 /**
@@ -120,7 +112,7 @@ function onNewTask(): void {
  */
 watch(isNewDraft, (isNew) => {
   const id = currentId.value;
-  if (!isNew && id) syncQuery(id);
+  if (!isNew && id) openEditor(id);
 });
 
 // ===== 列表态数据 =====
@@ -136,6 +128,7 @@ const bindingsReady = computed(() => Object.keys(profiles.value).length > 0);
 const rows = computed(() => buildHttpTaskRows(httpTasks.value, bindingIndex.value));
 
 const visibleRows = computed(() => filterHttpTaskRows(rows.value, searchQuery.value));
+const drag = useDragSort(httpTasks, (ids) => directory.saveTaskOrder("http", ids), visibleRows);
 
 // 行尾 ⋯ 菜单的开合 / 外部点击 / Esc / 键盘导航已收口进 AppDropdownMenu（E6），
 // 本组件不再持任何菜单状态。
@@ -183,10 +176,6 @@ const NOTICE_HELP =
   "HTTP 登录要生效，需在侧边栏「方案」里把登录方式设为「HTTP 登录」并选中一个任务。\n\n" +
   "本页只负责编辑与测试：任务本身不含账号密码，凭据与匹配规则留在方案里。";
 
-/** 自动保存状态字（缺口优先；新建未落盘时也不能说"改动自动保存"） */
-const autosaveText = computed(() =>
-  autosaveLabel(autosaveState.value, draftGapsNow.value, isNewDraft.value),
-);
 
 onMounted(async () => {
   await fetchHttpTasks();
@@ -203,68 +192,57 @@ onMounted(async () => {
         HTTP 登录任务
         <FieldHelp :text="NOTICE_HELP" wide />
       </h2>
-      <input
-        v-model="searchQuery"
-        class="tsk-search"
-        type="text"
-        placeholder="搜索名称 / ID / 描述 / 请求地址"
-        aria-label="搜索 HTTP 登录任务"
-      />
-      <CommunityTasksEntry />
-      <button type="button" class="btn btn-sm" title="从文件导入 HTTP 登录任务" @click="importHttpTask">
-        <IconApp name="upload" class="icon-sm" />
-        从文件导入
-      </button>
-      <!-- 与浏览器任务面板同一处修正：工具栏里的动作要用按钮外观，不用 `btn-ghost`
-           （它同时抹掉底色与边框，会变成"夹在按钮中间的裸文字"） -->
-      <a
-        :href="TASK_REPO_URL"
-        target="_blank"
-        rel="noopener"
-        class="btn btn-sm"
-        title="把你的 HTTP 登录任务分享到任务仓库，供他人一键导入"
-      >
-        <IconApp name="share-2" class="icon-sm" />
-        分享适配
-      </a>
-      <button type="button" class="btn btn-sm btn-primary" @click="onNewTask">
-        <IconApp name="plus" class="icon-sm" />
-        新建 HTTP 登录任务
-      </button>
+      <div v-if="directory.loaded.value" class="tsk-toolbar-actions">
+        <TaskListSearch v-model="searchQuery" label="搜索 HTTP 登录任务" placeholder="搜索名称 / ID / 地址" />
+        <CommunityTasksEntry v-if="httpTasks.length" />
+        <TaskLoginTools @import="importHttpTask" />
+        <button v-if="httpTasks.length" type="button" class="btn btn-sm btn-primary" @click="onNewTask">
+          <IconApp name="plus" class="icon-sm" />
+          新建任务
+        </button>
+      </div>
     </div>
 
-    <div class="card tsk-table-card">
-      <table class="tsk-table http-tasks-table">
-        <colgroup>
+    <ListLoadError
+      v-if="directory.loadFailed.value"
+      title="HTTP 登录任务加载失败"
+      :cached="directory.loaded.value"
+      :loading="directory.loading.value"
+      @retry="directory.fetchDirectory(true)"
+    />
+    <div v-if="directory.loaded.value || !directory.loadFailed.value" class="card tsk-table-card">
+      <table class="tsk-table">
+        <colgroup v-if="httpTasks.length">
           <col class="tsk-col-drag" />
           <col class="tsk-col-name" />
           <col class="tsk-col-id" />
-          <col class="tsk-col-flex" />
+          <col class="tsk-col-request" />
           <col class="tsk-col-bind" />
           <col class="tsk-col-mtime" />
           <col class="tsk-col-actions" />
         </colgroup>
-        <thead>
+        <thead v-if="httpTasks.length">
           <tr>
-            <th scope="col" class="tsk-drag-cell"></th>
+            <th scope="col" class="tsk-drag-cell"><span class="sr-only">排序</span></th>
             <th scope="col">名称</th>
             <th scope="col" class="tsk-cell-id">任务 ID</th>
-            <th scope="col" class="tsk-cell-flex">请求</th>
+            <th scope="col" class="tsk-cell-request">请求</th>
             <th scope="col" class="tsk-cell-bind">绑定方案</th>
             <th scope="col" class="tsk-cell-mtime">最近修改</th>
             <th scope="col" class="tsk-actions">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-if="listLoading">
+          <tr v-if="!directory.loaded.value">
             <td colspan="7">
               <div class="loading-state"><div class="spinner"></div><p>正在加载 HTTP 登录任务…</p></div>
             </td>
           </tr>
           <tr v-else-if="!httpTasks.length">
             <td colspan="7">
-              <EmptyState icon="globe" :stroke-width="1.5" title="暂无 HTTP 登录任务" description="HTTP 登录任务直接向网关发登录请求，不开浏览器、不需要 Python 与 Playwright">
+              <EmptyState icon="globe" :stroke-width="1.5" title="暂无 HTTP 登录任务" description="在社区任务库搜索学校，导入现成的 HTTP 登录流程">
                 <template #actions>
+                  <CommunityTasksEntry>从社区导入</CommunityTasksEntry>
                   <button type="button" class="btn btn-sm btn-primary" @click="onNewTask">
                     <IconApp name="plus" />新建 HTTP 登录任务
                   </button>
@@ -280,55 +258,24 @@ onMounted(async () => {
           <tr
             v-for="row in visibleRows"
             :key="row.id"
-            data-draggable-list
-            @dragstart="drag.handleDragStart($event, drag.indexOf(row.id))"
-            @dragover="drag.onDragOver($event, drag.indexOf(row.id))"
-            @drop="drag.onDrop($event, drag.indexOf(row.id))"
-            @dragend="drag.onDragEnd($event)"
+            v-bind="drag.rowBindings(row.id)"
             @click="openEditor(row.id)"
           >
-            <td class="tsk-drag-cell" @click.stop>
-              <div class="tsk-order-group">
-                <!-- 拖拽把手是指针专用装饰：键盘排序走旁边「上移 / 下移」按钮，
-                     屏读器不播报避免与按钮重复（no-static 由此豁免） -->
-                <div
-                  class="task-drag-handle"
-                  title="拖拽排序"
-                  aria-hidden="true"
-                  @mousedown="drag.onHandleMouseDown($event)"
-                  @mouseup="drag.onHandleMouseUp($event)"
-                >
-                  <IconApp name="list" class="icon-sm" />
-                </div>
-                <button
-                  type="button"
-                  class="tsk-order-btn"
-                  :title="`上移：${row.name || row.id}`"
-                  :aria-label="`上移：${row.name || row.id}`"
-                  :disabled="drag.indexOf(row.id) === 0"
-                  @click="drag.moveBy(row.id, -1)"
-                >
-                  <IconApp name="chevron-up" class="icon-sm" />
-                </button>
-                <button
-                  type="button"
-                  class="tsk-order-btn"
-                  :title="`下移：${row.name || row.id}`"
-                  :aria-label="`下移：${row.name || row.id}`"
-                  :disabled="drag.indexOf(row.id) === httpTasks.length - 1"
-                  @click="drag.moveBy(row.id, 1)"
-                >
-                  <IconApp name="chevron-down" class="icon-sm" />
-                </button>
-              </div>
-            </td>
+            <TaskOrderCell
+              :name="row.name || row.id"
+              :position="drag.indexOf(row.id)"
+              :count="visibleRows.length"
+              :saving="drag.saving.value"
+              :move="(delta) => drag.moveBy(row.id, delta)"
+            />
             <td>
-              <span class="tsk-name">{{ row.name || row.id }}</span>
-              <span v-if="row.description" class="tsk-name-sub">{{ row.description }}</span>
+              <span class="tsk-name" :title="row.name || row.id">{{ row.name || row.id }}</span>
+              <span v-if="row.description" class="tsk-name-sub" :class="{ 'tsk-request-description': row.url }">{{ row.description }}</span>
+              <span v-if="row.url" class="tsk-name-sub tsk-request-narrow" :title="row.url">{{ row.method }} {{ row.url }}</span>
             </td>
             <td class="tsk-cell-id tsk-cell-ellipsis"><span class="tsk-mono">{{ row.id }}</span></td>
-            <td class="tsk-cell-flex tsk-cell-ellipsis">
-              <span class="tsk-chip-slot">
+            <td class="tsk-cell-request tsk-cell-ellipsis">
+              <span class="tsk-chip-slot" :title="row.url">
                 <span v-if="row.method" class="chip chip--dense">{{ row.method }}</span>
                 <span class="tsk-sub tsk-cell-ellipsis">{{ row.url || '—' }}</span>
               </span>
@@ -356,7 +303,7 @@ onMounted(async () => {
                     <IconApp name="more-vertical" class="icon-sm" />
                   </button>
                 </template>
-                <AppDropdownMenuItem :disabled="duplicatingIds.has(row.id)" @select="duplicateHttpTask(row.id)">复制为新任务</AppDropdownMenuItem>
+                <AppDropdownMenuItem :disabled="duplicatingIds.has(row.id)" @select="copyTask(row.id)">复制为新任务</AppDropdownMenuItem>
                 <AppDropdownMenuItem :disabled="exportingIds.has(row.id)" @select="exportHttpTask(row.id)">导出 JSON</AppDropdownMenuItem>
                 <AppDropdownMenuItem class="tsk-menu-danger" @select="deleteHttpTask(row.id)">删除</AppDropdownMenuItem>
               </AppDropdownMenu>
@@ -368,7 +315,7 @@ onMounted(async () => {
         <span>共 {{ httpTasks.length }} 个任务</span>
         <span v-if="searchQuery.trim()">· {{ visibleRows.length }} 个匹配</span>
         <span class="tsk-spacer"></span>
-        <span>点行进入编辑 · 改动自动保存</span>
+        <span class="tsk-foot-hint">点行进入编辑 · 改动自动保存</span>
       </div>
     </div>
   </div>
@@ -376,7 +323,7 @@ onMounted(async () => {
   <!-- ==================== 编辑态（二级页） ==================== -->
   <div v-else-if="httpTaskDraft" class="tsk-editor-page">
     <div class="tsk-crumb">
-      <button type="button" class="tsk-crumb-back" @click="closeEditor">
+      <button type="button" class="tsk-crumb-back" @click="returnToList">
         <IconApp name="chevron-down" class="icon-sm tsk-crumb-icon" />
         返回任务
       </button>
@@ -386,7 +333,7 @@ onMounted(async () => {
 
     <div class="tsk-editor-head">
       <h2 class="tsk-editor-title">{{ httpTaskDraft.name || '未命名 HTTP 登录任务' }}</h2>
-      <span :class="autosaveText.cls">{{ autosaveText.text }}</span>
+      <TaskSaveStatus :state="autosaveDisplayState" :gaps="draftGapsNow" :is-new="isNewDraft" @retry="retrySave" />
       <span class="tsk-spacer"></span>
       <button type="button" class="btn btn-sm" title="导出任务 JSON" @click="exportHttpTask(httpTaskDraft.id)">
         <IconApp name="download" class="icon-sm" />
@@ -521,12 +468,7 @@ onMounted(async () => {
 /* 面板专属样式：共享版式（列表页 / 表格 / 菜单 / 二级页 / 状态字 / 缺口条）在
    styles/pages/tasks.css 的 `tsk-*` 组里，这里只留本面板独有的两处。 */
 
-/* 名称列略宽于共享默认值：本表的名称格是两行（名称 + 描述副行），20% 会把描述挤成
-   半句；剩余宽度仍由「请求」列（`tsk-col-flex` = auto）吃。共享列宽已改走
-   `--tsk-col-name-w` 变量（见 styles/pages/tasks.css），这里只声明变量，不改写共享值。 */
-.http-tasks-table {
-  --tsk-col-name-w: 24%;
-}
+
 
 .http-start-list { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; list-style: none; }
 .http-start-list li { display: flex; align-items: flex-start; gap: 10px; }

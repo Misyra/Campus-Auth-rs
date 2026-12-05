@@ -820,20 +820,6 @@ export interface Profile {
    * 脚本退出码 0 视为本次尝试成功（真终态仍由登录后网络验证确认）。
    */
   active_script_task: string;
-  /**
-   * 是否启用持久浏览器会话（门户「记住密码」模式；仅浏览器渠道生效）。
-   *
-   * 启用后浏览器渠道登录走「持久上下文打开门户页 + 回放 recorded_actions +
-   * 网络验证兜底」；开关随方案保存通道（PUT）落盘。
-   */
-  persistent_session_enabled?: boolean;
-  /**
-   * 持久会话录制动作（配置会话 stop 时由后端落盘，按 ts 升序）。
-   *
-   * 不是用户手编字段：编辑器保存**不回传**它（载荷中已剥离，见 useProfiles.saveProfile
-   * 的注释），防止编辑器打开期间的旧草稿把配置会话刚写入的新录制覆盖回去。
-   */
-  recorded_actions?: RecordedAction[];
   [key: string]: unknown;
 }
 
@@ -1024,19 +1010,34 @@ export interface ProfileUpdatePayload extends Partial<Profile> {
 /** POST /api/profiles/{id}/config-session/start 结果：配置浏览器已拉起、录制已开启 */
 export interface ConfigSessionStartResult {
   started: boolean;
+  session_id: string;
+}
+
+/** 浏览器设置可继续操作的会话。 */
+export interface PersistentBrowserActiveSession {
+  profile_id: string;
+  session_id: string;
+  mode: "browse" | "click";
+}
+
+/** 全局持久浏览器配置的界面摘要。 */
+export interface PersistentBrowserSessionStatus {
+  enabled: boolean;
+  recorded_count: number;
+  active_session: PersistentBrowserActiveSession | null;
 }
 
 /**
  * POST /api/profiles/{id}/config-session/stop 结果：会话已结束。默认（apply=true
- * 非 discard）录制动作与持久开关已写回方案；`apply=false`（任务录制路径）与
- * `discard=true` 仅结算会话、不写方案。
+ * 非 discard）将一个登录点击写入全局浏览器配置。
+ * 任务录制和放弃操作仅结算本次会话。
  */
 export interface ConfigSessionStopResult {
   /** 本次会话录制的动作数（Worker 侧截断后落盘的数量） */
   recorded_count: number;
   /** 动作数超出单次上限被截断时为 true */
   truncated: boolean;
-  /** 后端是否已置位持久会话开关（apply=true 非 discard 时恒为 true；apply=false / discard 回方案当前值） */
+  /** 全局持久会话的当前开关。 */
   persistent_session_enabled: boolean;
   /** 本次会话录制的动作序列（informational 回显；「录制新任务」经 `apply=false` 消费本字段生成任务） */
   recorded_actions?: RecordedAction[];
@@ -1141,6 +1142,8 @@ export interface ProfileListResponse {
 export interface NetworkDetectResult {
   gateway_ip: string | null;
   ssid: string | null;
+  wifi_location_access?: "required" | "requested" | "denied" | null;
+  can_request_wifi_access?: boolean;
   matched_profile_id?: string | null;
   matched_profile_name?: string | null;
 }
