@@ -73,7 +73,7 @@ rand = "0.8"
 # 纯 Rust 实现（无 C 依赖）；密钥生成直接用 rand 的 OsRng 填 32 字节种子，无需 rand_core 特性。
 # zeroize 显式声明防漂移：它是 2.x 的默认特性（SigningKey 的 ZeroizeOnDrop 私钥
 # drop 清零依赖它），上游若收缩默认特性集，隐式依赖会静默失去该保证
-ed25519-dalek = { version = "2", features = ["zeroize"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
 
 # CLI & 日志
 clap = { version = "4", features = ["derive", "env"] }
