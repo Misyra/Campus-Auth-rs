@@ -130,7 +130,7 @@ class MainActivity : Activity() {
      *
      * acceptTypes 为前端 input accept 按逗号拆分的结果（如 [".zip",".tar.gz"]
      * 或 ["application/json",".json"]）：ACTION_GET_CONTENT 的 type 只认单条
-     * MIME，取首个含 "/" 的条目，纯扩展名列表退 "*/*" 由系统选择器过滤兜底。
+     * MIME，取首个含 "/" 的条目。只有扩展名时由系统选择器显示全部文件类型。
      * 结果经 onActivityResult 回传（取消时 parseResult 返回 null 恰好结算回调）。
      */
     private fun openFileChooser(
@@ -276,8 +276,8 @@ class MainActivity : Activity() {
     }
 
     /** API 29+：MediaStore.Downloads 插入（无需权限，系统「下载」目录对用户可见） */
-    private fun saveViaMediaStore(fileName: String, mime: String, bytes: ByteArray): String? =
-        try {
+    private fun saveViaMediaStore(fileName: String, mime: String, bytes: ByteArray): String? {
+        return try {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
@@ -290,6 +290,7 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             null
         }
+    }
 
     /** API 26-28 兼容回退：应用外部下载目录（无需权限；无 MediaStore.Downloads 集合） */
     private fun saveToAppDownloads(fileName: String, bytes: ByteArray): String? =
