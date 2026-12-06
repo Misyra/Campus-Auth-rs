@@ -126,6 +126,15 @@ jobs:
           cp openwrt/dist-*/campus-auth-* openwrt/dist/
           cp openwrt/dist-*/campus-auth_* openwrt/dist/
           cp -n openwrt/dist-*/luci-app-campus-auth_* openwrt/dist/
+          # GitHub 会把资产文件名中的 ~ 改成点；先同步文件名与校验文件内容。
+          for package in openwrt/dist/*~*.ipk; do
+            [ -f "$package" ] || continue
+            published="${package//[~]/.}"
+            mv "$package" "$published"
+            mv "$package.sha256" "$published.sha256"
+            name="${published##*/}"
+            (cd openwrt/dist && sha256sum "$name" > "$name.sha256")
+          done
       - name: 上传已有 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
