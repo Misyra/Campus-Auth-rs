@@ -511,6 +511,8 @@ jobs:
   docker-manifest:
     name: 发布 Docker 多架构清单
     needs: docker
+    # 手动补建会跳过桌面构建，只以两个架构镜像的结果决定是否合并。
+    if: ${{ !cancelled() && needs.docker.result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
