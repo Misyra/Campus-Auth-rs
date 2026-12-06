@@ -26,8 +26,9 @@ WORKDIR /build
 # 利用 Cargo 依赖缓存：先拷贝清单拉依赖，再拷贝源码
 COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY openapi.json ./
-# 创建空入口骗过 cargo fetch 的路径检查
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "fn main() {}" > src/helper_main.rs
+# 为清单声明的库和两个二进制提供入口，供 cargo fetch 解析目标。
+RUN mkdir -p src && touch src/lib.rs \
+    && echo "fn main() {}" > src/main.rs && echo "fn main() {}" > src/helper_main.rs
 RUN cargo fetch --locked
 # 拷贝真实源码与前端产物
 # 注意：不要把 python_worker 拷进本阶段——Rust 编译期零引用（嵌入面仅

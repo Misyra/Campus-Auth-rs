@@ -25,6 +25,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      docker_release_tag:
+        description: 已发布测试版的标签，仅重建 Docker 镜像
+        required: true
+        type: string
 
 # gh release create/upload 需要写权限
 permissions:
@@ -32,7 +38,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.docker_release_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -52,6 +58,7 @@ jobs:
 
   build:
     name: 构建 ${{ matrix.target }}
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -441,6 +448,7 @@ jobs:
     # 版本门禁（tag 与 Cargo.toml 一致）只在 build job 校验，架构镜像推送必须排在其后，
     # 否则门禁失败时镜像仍会被推上 ghcr（代价：发布串行，约 +10-15 分钟）
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -455,8 +463,26 @@ jobs:
             suffix: arm64
     env:
       IMAGE_NAME: ghcr.io/misyra/campus-auth-rs
+      IMAGE_TAG: ${{ inputs.docker_release_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.docker_release_tag || github.ref_name }}
+
+      - name: 核对镜像源码版本
+        id: source
+        env:
+          DOCKERFILE_COMMIT: ${{ github.workflow_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]]
+            test "$(gh release view "$IMAGE_TAG" --json isDraft,isPrerelease --jq '.isPrerelease and (.isDraft | not)')" = true
+            git fetch --no-tags origin "$DOCKERFILE_COMMIT"
+            # 应用当前 Docker 构建修复，应用源码仍取已公开发布的标签。
+            git show "${DOCKERFILE_COMMIT}:Dockerfile" > Dockerfile
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: 登录 GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -474,21 +500,22 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           push: true
-          tags: ${{ env.IMAGE_NAME }}:${{ github.ref_name }}-${{ matrix.suffix }}
+          tags: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}-${{ matrix.suffix }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
           cache-from: type=gha,scope=docker-${{ matrix.suffix }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.suffix }}
 
   docker-manifest:
     name: 发布 Docker 多架构清单
-    needs: [build, docker]
+    needs: docker
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
       IMAGE_NAME: ghcr.io/misyra/campus-auth-rs
+      IMAGE_TAG: ${{ inputs.docker_release_tag || github.ref_name }}
     steps:
       - name: 登录 GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -502,14 +529,27 @@ jobs:
 
       - name: 合并并校验多架构镜像
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mutable_tag="latest"
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          if [[ "$IMAGE_TAG" == *-* ]]; then
             mutable_tag="prerelease"
           fi
+          tags=(--tag "$IMAGE_NAME:$IMAGE_TAG")
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            # 重建旧测试版时保留已指向较新版本的通道标签。
+            latest_test=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.prerelease and (.draft | not)) | [.published_at,.tag_name] | @tsv' \
+              | sort -r | awk 'NR==1 {print $2}')
+            if [ "$latest_test" = "$IMAGE_TAG" ]; then
+              tags+=(--tag "$IMAGE_NAME:$mutable_tag")
+            fi
+          else
+            tags+=(--tag "$IMAGE_NAME:$mutable_tag")
+          fi
           docker buildx imagetools create \
-            --tag "$IMAGE_NAME:$GITHUB_REF_NAME" \
-            --tag "$IMAGE_NAME:$mutable_tag" \
-            "$IMAGE_NAME:$GITHUB_REF_NAME-amd64" \
-            "$IMAGE_NAME:$GITHUB_REF_NAME-arm64"
-          docker buildx imagetools inspect "$IMAGE_NAME:$GITHUB_REF_NAME"
+            "${tags[@]}" \
+            "$IMAGE_NAME:$IMAGE_TAG-amd64" \
+            "$IMAGE_NAME:$IMAGE_TAG-arm64"
+          docker buildx imagetools inspect "$IMAGE_NAME:$IMAGE_TAG"
