@@ -131,7 +131,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=(openwrt/dist/campus-auth-* openwrt/dist/campus-auth_* openwrt/dist/luci-app-campus-auth_*)
-          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${assets[@]}" --clobber
 
   sdk-packages:
     name: SDK ${{ matrix.version }} x86_64
@@ -217,4 +217,4 @@ jobs:
         if: inputs['publish-release'] == true && matrix.format == 'apk'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" sdk-output/* --clobber
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" sdk-output/* --clobber
